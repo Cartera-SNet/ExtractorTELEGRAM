@@ -31,9 +31,7 @@ A **todos** los registrados les llegan, sin preguntar:
 | `TELEGRAM_AVISO_TOKEN` | Una clave inventada por ti (ej. una contraseña larga cualquiera) — la vas a usar también en el Extractor |
 | `UMBRAL_ERRORES_ALERTA` | (opcional) porcentaje de error a partir del cual el aviso se marca como alerta. Por defecto 20 |
 
-⚠️ **Importante:** este servicio **no** debe tener `sleepApplication: true` — ya viene
-configurado en `false` en `railway.json`, no lo cambies. Debe estar siempre despierto
-para poder recibir avisos y responder preguntas a cualquier hora.
+💤 **Modo ahorro (se duerme solo):** `railway.json` trae `sleepApplication: true`. Si pasan unos 5 a 10 minutos sin tráfico, Railway duerme el bot; cuando alguien le escribe en Telegram o un Extractor le avisa, despierta solo. Mientras un lote corre, el Extractor le avisa cada 2 minutos y el bot se queda despierto. Ver la sección 10.
 
 4. Espera a que despliegue. Anota la URL pública que Railway le asigna (algo como
    `https://tu-bot-telegram.up.railway.app`).
@@ -226,6 +224,25 @@ Los archivos se guardan de forma segura (archivo temporal y cambio de golpe), as
 personas (chat_id) y nombres/versiones de PC; **nunca** los tokens ni las claves.
 **Importante con un Volume:** cada vez que subes el bot hay unos segundos de interrupción (Railway no puede tener dos copias con el mismo disco). Un servicio solo puede tener un Volume, y no se pueden usar réplicas.
 Si en los registros del bot sale un error de permisos al guardar, agrega la variable `RAILWAY_RUN_UID` con valor `0` y vuelve a subir.
+
+## 10. Modo ahorro: el bot se duerme cuando nadie lo usa
+`railway.json` trae `"sleepApplication": true` (en el panel de Railway se llama **Serverless**). Lo que está escrito en `railway.json` **manda sobre el panel**: no hace falta tocar nada allá.
+
+| Situación | Qué pasa |
+|---|---|
+| Hay un lote corriendo en algún PC | El Extractor avisa cada 2 minutos: el bot **no se duerme**. |
+| Nadie corre nada ni le escribe al bot, 5 a 10 minutos | Railway lo **duerme** (casi no gasta). |
+| Alguien escribe un comando en Telegram | Se **despierta solo**. La primera respuesta puede tardar unos segundos; si Telegram no logra entregar el mensaje, lo reintenta. |
+| Un Extractor manda un aviso | Se despierta. Si el primer intento falla por el arranque, el siguiente aviso (máximo 2 minutos después) sí entra. |
+
+**Hazlo así (en este orden):**
+1. Crea primero el Volume (sección 9). Sin Volume, al dormirse el bot puede perder lo que tenía en memoria y los archivos de estado.
+2. Sube este zip: el cambio solo se aplica con un despliegue nuevo.
+3. Comprueba en Railway que el servicio diga que está en modo Serverless / puede dormir, y mira que 10 minutos después de que no pase nada aparezca como dormido.
+
+**Para que de verdad se duerma:** no pongas ningún monitor que visite la dirección del bot cada pocos minutos (tipo UptimeRobot): eso lo mantiene despierto.
+**Para volver a dejarlo siempre despierto:** pon `"sleepApplication": false` en `railway.json` y sube de nuevo.
+El bot no tiene ningún hilo ni temporizador propio que lo mantenga despierto: las revisiones (lote atascado, versión nueva) se hacen cuando llega un aviso o una consulta.
 
 ## Pruebas
 ```
