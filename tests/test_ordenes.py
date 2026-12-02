@@ -262,7 +262,7 @@ class TestWebhookSecretoYAvisos(Base):
         ok = self.c.post("/webhook", json=mensaje(111, "/estado"), headers={"X-Telegram-Bot-Api-Secret-Token": "s3"})
         self.assertEqual(ok.status_code, 200)
 
-    def test_aviso_terminado_muestra_pendientes_y_reenvia_los_dos_excel(self):
+    def test_aviso_terminado_muestra_pendientes_y_no_reenvia_excel(self):
         enviados_docs = []
         with mock.patch.object(bot, "_enviar_documento_a_todos", lambda nombre, cont, pie="": enviados_docs.append((nombre, cont, pie))), \
              mock.patch.object(bot, "_enviar_a_todos", lambda texto: self.enviados.append(("todos", texto, None))):
@@ -274,7 +274,8 @@ class TestWebhookSecretoYAvisos(Base):
                 "excel_maestro_b64": base64.b64encode(b"BBB").decode(), "excel_maestro_nombre": "casos_incompletos_con_maestro_L9.xlsx"})
         texto = next(t for c, t, _ in self.enviados if c == "todos")
         self.assertIn("solo empresa logueada", texto); self.assertIn("2 sin descargar", texto); self.assertIn("5 incompletos", texto)
-        self.assertEqual([(n, c) for n, c, _ in enviados_docs], [("casos_sin_descargar_L9.xlsx", b"AAA"), ("casos_incompletos_con_maestro_L9.xlsx", b"BBB")])
+        # Los Excel de reintento están deshabilitados a propósito (ver comentario en recibir_aviso): no se reenvía ninguno.
+        self.assertEqual(enviados_docs, [])
 
 
 if __name__ == "__main__":

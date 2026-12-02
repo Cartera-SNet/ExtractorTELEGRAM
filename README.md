@@ -182,6 +182,29 @@ desde afuera. Además:
 El aviso de «Lote terminado» ahora indica el **modo de búsqueda** («solo empresa logueada» o «con maestro»), cuántos
 casos quedaron **sin descargar** y cuántos **incompletos con maestro en otra empresa**.
 
+## 8. Versión del Extractor y aviso de «salió una versión nueva»
+Desde el Extractor **v1.2.1**, cada PC manda su versión en los avisos y en la consulta de órdenes. El bot:
+
+- Muestra **«Extractor: vX.Y.Z»** en `/estado` y en el aviso de «Terminado» (con ⚠️ si ya hay una más nueva).
+- Cada `REVISION_VERSION_CADA_MIN` minutos (60) mira el **último release** del repositorio del Extractor en GitHub.
+  La consulta se hace cuando llega un aviso o una consulta de un PC, así que no mantiene el servicio despierto por sí sola.
+- Si sale una versión nueva, manda **un aviso** a todos los registrados con la lista de PC que siguen en una versión anterior,
+  y un **recordatorio cada 24 h** mientras algún PC siga atrás. Máximo **3 mensajes** por versión (`MAX_AVISOS_VERSION`).
+  Si todos ya actualizaron, no hay recordatorio.
+- La primera vez que el bot ve una versión **solo la anota** (no avisa de algo que ya existía cuando lo instalaste).
+- Un PC que no reporta hace más de 14 días no cuenta como «desactualizado». Un Extractor viejo que no manda versión sigue funcionando igual.
+- Se guarda en `versiones_extractor.json` (junto a los demás archivos de estado).
+
+| Variable (opcional) | Valor |
+|---|---|
+| `REPO_EXTRACTOR` | Repositorio de GitHub con los releases del Extractor. Por defecto `Cartera-SNet/ExtractorDDigitales` (debe ser público). |
+| `REVISION_VERSION_CADA_MIN` | Cada cuántos minutos mirar GitHub. Por defecto 60. |
+| `RECORDATORIO_VERSION_HORAS` | Horas entre recordatorios. Por defecto 24. |
+| `MAX_AVISOS_VERSION` | Tope de mensajes por versión (aviso + recordatorios). Por defecto 3. |
+
+**Al actualizar el bot:** sube la carpeta a Railway; no hace falta tocar variables ni volver a abrir `/configurar-webhook`.
+Los avisos de versión empiezan cuando publiques el release **v1.2.1** del Extractor y los PC (ya con v1.2.1) empiecen a reportar.
+
 ## Pruebas
 ```
 python -m unittest discover -s tests -v

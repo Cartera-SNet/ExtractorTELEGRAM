@@ -36,6 +36,7 @@ Arranque: gunicorn --workers 1 --threads 4 --bind 0.0.0.0:$PORT app:app
 import os
 import io
 import json
+import re
 import time
 import base64
 import uuid
@@ -63,6 +64,12 @@ UMBRAL_ERRORES_ALERTA = float(os.environ.get("UMBRAL_ERRORES_ALERTA", "20"))
 # noticias, algo probablemente se congeló (red caída, Tesseract
 # colgado, etc.) en vez de seguir avanzando en silencio.
 UMBRAL_ATASCADO_MINUTOS = float(os.environ.get("UMBRAL_ATASCADO_MINUTOS", "20"))
+# Aviso de «salió una versión nueva del Extractor» (se mira el último release publicado en GitHub).
+REPO_EXTRACTOR = os.environ.get("REPO_EXTRACTOR", "Cartera-SNet/ExtractorDDigitales").strip()
+REVISION_VERSION_CADA_MIN = float(os.environ.get("REVISION_VERSION_CADA_MIN", "60"))   # cada cuánto se consulta GitHub
+RECORDATORIO_VERSION_HORAS = float(os.environ.get("RECORDATORIO_VERSION_HORAS", "24"))  # entre recordatorios
+MAX_AVISOS_VERSION = int(os.environ.get("MAX_AVISOS_VERSION", "3"))                     # 1 aviso + recordatorios, máximo
+DIAS_PC_ACTIVO = 14   # un PC que no reporta hace más de esto deja de contarse como «desactualizado»
 
 # ── Órdenes remotas (detener / reanudar / reiniciar un lote desde Telegram) ──
 # Solo las personas listadas aquí pueden dar órdenes (el resto sigue pudiendo CONSULTAR).
@@ -144,6 +151,7 @@ ARCHIVO_ESTADO = Path(__file__).resolve().parent / "estado_lotes.json"
 ARCHIVO_USUARIOS = Path(__file__).resolve().parent / "usuarios_registrados.json"
 ARCHIVO_HISTORIAL = Path(__file__).resolve().parent / "historial_terminados.json"
 ARCHIVO_ORDENES = Path(__file__).resolve().parent / "ordenes_remotas.json"
+ARCHIVO_VERSIONES = Path(__file__).resolve().parent / "versiones_extractor.json"
 
 
 def _cargar_estado_disco():
@@ -792,6 +800,11 @@ def _texto_estado(clave_lote: str) -> str:
 
     lineas.append(f"Avance: {procesados} / {total} ({pct}%)")
     lineas.append(f"OK: {ok} · Error: {err}")
+    if info.get("version"):
+        publicada = _ULTIMA_PUBLICADA["version"]
+        atrasada = (publicada and _version_tupla(info["version"]) is not None
+                    and _version_tupla(info["version"]) < (_version_tupla(publicada) or (0, 0, 0)))
+        lineas.append(f"Extractor: v{info['version']}" + (f" ⚠️ hay una más nueva (v{publicada})" if atrasada else ""))
     if info.get("modo_busqueda"):
         lineas.append(f"Búsqueda: {info['modo_busqueda']}")
     if info.get("evento") == "terminado" and (info.get("sin_descargar") or info.get("incompletos_maestro")):
@@ -963,6 +976,9 @@ def recibir_aviso():
     clave_lote = datos.get("clave_lote")
     if not clave_lote:
         return jsonify({"ok": False, "error": "falta clave_lote"}), 400
+
+    _registrar_version_fuente(datos.get("fuente"), datos.get("version"))
+    _disparar_revision_version()
 
     # Caso especial: "borrado" -- cuando alguien le da al botón "Borrar
     # progreso" en el Extractor, ese lote deja de existir DE VERDAD, no
@@ -1291,6 +1307,146 @@ def webhook_telegram():
 # Seguridad: (1) solo TELEGRAM_ADMIN_IDS pueden pedir órdenes; (2) siempre se pide
 # confirmar con un botón; (3) la orden solo la recoge quien conozca TELEGRAM_AVISO_TOKEN;
 # (4) una orden no recogida en VIGENCIA_ORDEN_SEG se descarta.
+# ─────────────────────────────────────────────────────────────
+# Versiones del Extractor: qué versión corre cada PC y aviso de «salió una nueva»
+# ─────────────────────────────────────────────────────────────
+# Cada PC manda su `version` en los avisos y en la consulta de órdenes (el Extractor v1.2.1 o más nuevo). El bot mira
+# GitHub (último release) cada REVISION_VERSION_CADA_MIN minutos y, si hay una más nueva que la que algún PC reporta,
+# avisa a todos los registrados: UN aviso y recordatorios diarios, máximo MAX_AVISOS_VERSION, mientras algún PC siga atrás.
+FUENTES_VERSION = {}     # fuente -> {"version": "1.2.1", "visto": timestamp}
+AVISO_VERSION = {"ultima": "", "avisos": 0, "ts": 0.0}   # estado de los avisos de la última versión conocida
+_REVISION_VERSION = {"ts": 0.0, "en_curso": False}
+_ULTIMA_PUBLICADA = {"version": ""}                      # última versión publicada en GitHub vista por el bot
+
+
+def _version_tupla(texto):
+    """'v1.2.10' -> (1, 2, 10). Devuelve None si no tiene forma de versión."""
+    m = re.fullmatch(r"\s*[vV]?(\d+)\.(\d+)\.(\d+)\s*", str(texto or ""))
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def _guardar_versiones_disco():
+    try:
+        ARCHIVO_VERSIONES.write_text(json.dumps({"fuentes": FUENTES_VERSION, "aviso": AVISO_VERSION,
+                                                 "publicada": _ULTIMA_PUBLICADA["version"]}, ensure_ascii=False), encoding="utf-8")
+    except Exception as e:
+        print(f"[versiones] no se pudo guardar versiones_extractor.json: {e}", flush=True)
+
+
+def _cargar_versiones_disco():
+    try:
+        if ARCHIVO_VERSIONES.exists():
+            d = json.loads(ARCHIVO_VERSIONES.read_text(encoding="utf-8"))
+            FUENTES_VERSION.update(d.get("fuentes") or {})
+            AVISO_VERSION.update(d.get("aviso") or {})
+            _ULTIMA_PUBLICADA["version"] = d.get("publicada") or ""
+    except Exception as e:
+        print(f"[versiones] no se pudo leer versiones_extractor.json: {e}", flush=True)
+
+
+def _registrar_version_fuente(fuente, version):
+    """Anota qué versión corre `fuente` (si la mandó y tiene forma de versión)."""
+    fuente = str(fuente or "").strip()
+    if not fuente or _version_tupla(version) is None:
+        return
+    v = ".".join(str(x) for x in _version_tupla(version))
+    with LOCK:
+        previa = FUENTES_VERSION.get(fuente, {}).get("version")
+        FUENTES_VERSION[fuente] = {"version": v, "visto": time.time()}
+        if previa != v:
+            _guardar_versiones_disco()
+
+
+def _pcs_desactualizados(ultima):
+    """[(fuente, version)] de los PC vistos hace poco cuya versión es anterior a `ultima`."""
+    objetivo = _version_tupla(ultima)
+    if objetivo is None:
+        return []
+    limite = time.time() - DIAS_PC_ACTIVO * 86400
+    atrasados = []
+    with LOCK:
+        for fuente, d in FUENTES_VERSION.items():
+            t = _version_tupla(d.get("version"))
+            if d.get("visto", 0) >= limite and t is not None and t < objetivo:
+                atrasados.append((fuente, d["version"]))
+    return sorted(atrasados)
+
+
+def _consultar_ultima_version():
+    """Última versión publicada en GitHub (release más reciente, sin borradores ni pre-release). None si falla."""
+    try:
+        r = req_lib.get(f"https://api.github.com/repos/{REPO_EXTRACTOR}/releases/latest", timeout=10,
+                         headers={"Accept": "application/vnd.github+json", "User-Agent": "bot-extractor"})
+        if not r.ok:
+            return None
+        t = _version_tupla((r.json() or {}).get("tag_name"))
+        return ".".join(str(x) for x in t) if t else None
+    except Exception as e:
+        print(f"[versiones] no se pudo consultar GitHub: {e}", flush=True)
+        return None
+
+
+def _revisar_version_nueva(ahora=None):
+    """Una revisión: consulta GitHub y manda el aviso o recordatorio que toque. Pensada para llamarse en un hilo."""
+    ahora = ahora if ahora is not None else time.time()
+    ultima = _consultar_ultima_version()
+    if not ultima:
+        return False
+    enviar = None
+    with LOCK:
+        _ULTIMA_PUBLICADA["version"] = ultima
+        if not AVISO_VERSION["ultima"]:
+            # Primera vez que el bot ve una versión: solo la anota (no avisa de algo que ya existía al instalar el bot).
+            AVISO_VERSION.update(ultima=ultima, avisos=MAX_AVISOS_VERSION, ts=ahora)
+        elif _version_tupla(ultima) > (_version_tupla(AVISO_VERSION["ultima"]) or (0, 0, 0)):
+            AVISO_VERSION.update(ultima=ultima, avisos=0, ts=0.0)      # salió una nueva: se reinician los avisos
+    if AVISO_VERSION["ultima"] == ultima:
+        atrasados = _pcs_desactualizados(ultima)
+        with LOCK:
+            n, ts = AVISO_VERSION["avisos"], AVISO_VERSION["ts"]
+            if n == 0:
+                enviar = ("nueva", atrasados)
+            elif n < MAX_AVISOS_VERSION and atrasados and ahora - ts >= RECORDATORIO_VERSION_HORAS * 3600:
+                enviar = ("recordatorio", atrasados)
+            if enviar:
+                AVISO_VERSION.update(avisos=n + 1, ts=ahora)
+            _guardar_versiones_disco()
+    if enviar:
+        tipo, atrasados = enviar
+        titulo = "🆕 <b>Salió una versión nueva del Extractor</b>" if tipo == "nueva" else "⏰ <b>Recordatorio: hay PC sin actualizar</b>"
+        lineas = [titulo, "", f"Última versión: <b>v{ultima}</b>"]
+        if atrasados:
+            lineas.append("PC con una versión anterior:")
+            lineas += [f"• {f} — v{v}" for f, v in atrasados]
+        lineas += ["", "En cada PC: botón «Actualizaciones» del programa (nube con flecha) → Buscar → Instalar."]
+        _enviar_a_todos("\n".join(lineas))
+    return bool(enviar)
+
+
+def _disparar_revision_version():
+    """Llamada barata desde los avisos/consultas: como mucho una revisión cada REVISION_VERSION_CADA_MIN minutos y en
+    un hilo aparte (nunca retrasa la respuesta al Extractor)."""
+    ahora = time.time()
+    with LOCK:
+        if _REVISION_VERSION["en_curso"] or ahora - _REVISION_VERSION["ts"] < REVISION_VERSION_CADA_MIN * 60:
+            return False
+        _REVISION_VERSION.update(ts=ahora, en_curso=True)
+
+    def _correr():
+        try:
+            _revisar_version_nueva(ahora)
+        except Exception as e:
+            print(f"[versiones] error en la revisión: {e}", flush=True)
+        finally:
+            _REVISION_VERSION["en_curso"] = False
+
+    threading.Thread(target=_correr, name="revision-version", daemon=True).start()
+    return True
+
+
+_cargar_versiones_disco()
+
+
 ORDENES = {}   # id -> {id, comando, fuente, clave_lote, pedido_por, ts, estado, mensaje}
 ETIQUETA_ORDEN = {"d": "detener", "r": "reanudar", "x": "reiniciar"}
 NOMBRE_ORDEN = {"detener": "DETENER", "reanudar": "REANUDAR", "reiniciar": "REINICIAR (detener y reanudar)"}
@@ -1540,6 +1696,8 @@ def entregar_comandos():
     if TELEGRAM_AVISO_TOKEN and datos.get("token") != TELEGRAM_AVISO_TOKEN:
         return jsonify({"ok": False, "error": "token inválido"}), 403
     fuente = datos.get("fuente", "")
+    _registrar_version_fuente(fuente, datos.get("version"))
+    _disparar_revision_version()
     ahora = time.time()
     entregar = []
     with LOCK:
@@ -1592,6 +1750,9 @@ def salud():
         "servicio": "Bot de Telegram - Extractor de Documentos Digitales",
         "telegram_configurado": bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID),
         "lotes_en_memoria": len(LOTES),
+        "repo_extractor": REPO_EXTRACTOR,
+        "ultima_version_extractor": _ULTIMA_PUBLICADA["version"] or None,
+        "pcs_con_version": len(FUENTES_VERSION),
     })
 
 
