@@ -40,6 +40,7 @@ import re
 import time
 import base64
 import uuid
+import atexit
 import threading
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -176,10 +177,137 @@ ARCHIVO_HISTORIAL = DIR_DATOS / "historial_terminados.json"
 ARCHIVO_ORDENES = DIR_DATOS / "ordenes_remotas.json"
 ARCHIVO_VERSIONES = DIR_DATOS / "versiones_extractor.json"
 print(f"[arranque] archivos de estado en: {DIR_DATOS} ({'disco que se conserva' if DATOS_PERSISTENTES else 'se pierden al subir un zip'})", flush=True)
+# (más abajo: con DATABASE_URL también se guarda en la base de datos y se lee de ahí; ver «Base de datos»)
+
+
+# ─────────────────────────────────────────────────────────────
+# Base de datos (Neon / PostgreSQL) -- opcional, reemplaza al Volume
+# ─────────────────────────────────────────────────────────────
+# Si existe la variable DATABASE_URL, el estado se guarda TAMBIÉN en la base (esquema propio «extractor», separado de las
+# tablas de otros bots que usen la misma base). Sin la variable, todo sigue como antes (archivos / Volume).
+# Reglas para que el modo ahorro (Serverless) de Railway funcione:
+#   - Nunca queda una conexión abierta: cada operación abre y cierra la suya (una conexión abierta mantiene despierto al bot).
+#   - Las escrituras van a un hilo que nace al guardar y termina solo al vaciar la cola (nada corre en segundo plano).
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+ESQUEMA_DB = "extractor"
+_DB = {"ok": False, "error": ""}
+_DB_SIN_CARGAR = set()     # claves cuya lectura inicial falló: NO se escriben en la base (no pisar lo que no se pudo leer)
+_DB_COLA = {}              # clave -> último texto JSON por guardar (si llegan varios, solo importa el último)
+_DB_COLA_LOCK = threading.Lock()
+_DB_HILO = None
+
+
+def _db_conectar():
+    import psycopg2
+    return psycopg2.connect(DATABASE_URL, connect_timeout=8)
+
+
+def _db_preparar():
+    """Crea el esquema y la tabla si no existen. Nunca lanza: si falla, el bot sigue con archivos."""
+    if not DATABASE_URL:
+        return False
+    try:
+        con = _db_conectar()
+        try:
+            with con, con.cursor() as cur:
+                cur.execute(f"CREATE SCHEMA IF NOT EXISTS {ESQUEMA_DB}")
+                cur.execute(f"CREATE TABLE IF NOT EXISTS {ESQUEMA_DB}.estado ("
+                            "clave text PRIMARY KEY, valor jsonb NOT NULL, actualizado timestamptz NOT NULL DEFAULT now())")
+        finally:
+            con.close()
+        _DB.update(ok=True, error="")
+        return True
+    except Exception as e:
+        _DB.update(ok=False, error=str(e)[:200])
+        print(f"[base de datos] no se pudo preparar la base: {str(e)[:200]}", flush=True)
+        return False
+
+
+def _db_cargar(clave):
+    """('ok', valor) si hay algo guardado, ('vacio', None) si la clave no existe, ('error', None) si no se pudo leer."""
+    try:
+        con = _db_conectar()
+        try:
+            with con, con.cursor() as cur:
+                cur.execute(f"SELECT valor FROM {ESQUEMA_DB}.estado WHERE clave = %s", (clave,))
+                fila = cur.fetchone()
+        finally:
+            con.close()
+        return ("ok", fila[0]) if fila else ("vacio", None)
+    except Exception as e:
+        _DB.update(ok=False, error=str(e)[:200])
+        print(f"[base de datos] no se pudo leer «{clave}»: {str(e)[:200]}", flush=True)
+        return ("error", None)
+
+
+def _db_guardar_texto(clave, texto):
+    if clave in _DB_SIN_CARGAR:
+        estado, _ = _db_cargar(clave)
+        if estado == "vacio":
+            _DB_SIN_CARGAR.discard(clave)          # la base sigue sin nada de esto: ya se puede escribir sin pisar nada
+        else:
+            print(f"[base de datos] «{clave}» no se guarda en la base: al arrancar no se pudo leer; "
+                  f"reinicia el servicio para recuperarlo.", flush=True)
+            return
+    try:
+        con = _db_conectar()
+        try:
+            with con, con.cursor() as cur:
+                cur.execute(f"INSERT INTO {ESQUEMA_DB}.estado (clave, valor, actualizado) VALUES (%s, %s::jsonb, now()) "
+                            "ON CONFLICT (clave) DO UPDATE SET valor = EXCLUDED.valor, actualizado = now()", (clave, texto))
+        finally:
+            con.close()
+        _DB.update(ok=True, error="")
+    except Exception as e:
+        _DB.update(ok=False, error=str(e)[:200])
+        print(f"[base de datos] no se pudo guardar «{clave}»: {str(e)[:200]}", flush=True)
+
+
+def _db_vaciar_cola():
+    global _DB_HILO
+    while True:
+        with _DB_COLA_LOCK:
+            if not _DB_COLA:
+                _DB_HILO = None
+                return
+            clave, texto = _DB_COLA.popitem()
+        _db_guardar_texto(clave, texto)
+
+
+def _db_encolar(clave, texto):
+    """Anota el último valor de `clave` y, si no hay ya un hilo guardando, lanza uno. Es rápido: no espera a la base."""
+    global _DB_HILO
+    with _DB_COLA_LOCK:
+        _DB_COLA[clave] = texto
+        if _DB_HILO is not None:
+            return
+        _DB_HILO = threading.Thread(target=_db_vaciar_cola, name="guardado-db", daemon=True)
+        _DB_HILO.start()
+
+
+def _db_esperar(segundos=15):
+    """Espera a que termine lo pendiente (al cerrar el servicio y en las pruebas)."""
+    hilo = _DB_HILO
+    if hilo is not None:
+        hilo.join(segundos)
+    if _DB_COLA:
+        _db_vaciar_cola()
+
+
+atexit.register(_db_esperar)
+
+
+def _estado_base_de_datos():
+    if not DATABASE_URL:
+        return "no configurada"
+    return "conectada" if _DB["ok"] else "con error"
 
 
 def _escribir_json(ruta, objeto, **kw):
-    """Guarda en un archivo temporal y lo cambia de golpe: un corte a mitad no deja el archivo dañado."""
+    """Guarda en un archivo temporal y lo cambia de golpe: un corte a mitad no deja el archivo dañado.
+    Con DATABASE_URL, además deja el mismo contenido en la base (esquema «extractor»), sin hacer esperar a quien guarda."""
+    if DATABASE_URL:
+        _db_encolar(Path(ruta).stem, json.dumps(objeto, ensure_ascii=False))
     tmp = Path(str(ruta) + ".tmp")
     try:
         with open(tmp, "w", encoding="utf-8") as f:
@@ -193,15 +321,37 @@ def _escribir_json(ruta, objeto, **kw):
         raise
 
 
+def _leer_guardado(ruta):
+    """Lee un estado guardado: de la base si está configurada y tiene algo; si no, del archivo. None si no hay nada.
+    Si la base está configurada pero no se pudo leer, usa el archivo y NO escribirá esa clave en la base."""
+    if DATABASE_URL:
+        clave = Path(ruta).stem
+        # Si la base ya falló en este arranque, no se insiste con cada archivo (cada intento espera varios segundos).
+        estado, valor = _db_cargar(clave) if _DB["ok"] else ("error", None)
+        if estado == "ok":
+            return valor
+        if estado == "error":
+            _DB_SIN_CARGAR.add(clave)
+    ruta = Path(ruta)
+    if ruta.exists():
+        with open(ruta, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return None
+
+
+_db_preparar()
+print(f"[arranque] base de datos: {_estado_base_de_datos()}", flush=True)
+
+
 def _cargar_estado_disco():
     global LOTES
-    if ARCHIVO_ESTADO.exists():
-        try:
-            with open(ARCHIVO_ESTADO, "r", encoding="utf-8") as f:
-                LOTES.update(json.load(f))
+    try:
+        datos = _leer_guardado(ARCHIVO_ESTADO)
+        if datos is not None:
+            LOTES.update(datos)
             print(f"[arranque] {len(LOTES)} lote(s) recuperados de estado_lotes.json", flush=True)
-        except Exception as e:
-            print(f"[arranque] no se pudo leer estado_lotes.json: {e}", flush=True)
+    except Exception as e:
+        print(f"[arranque] no se pudo leer estado_lotes.json: {e}", flush=True)
 
 
 def _guardar_estado_disco():
@@ -213,13 +363,13 @@ def _guardar_estado_disco():
 
 def _cargar_usuarios_disco():
     global USUARIOS_REGISTRADOS
-    if ARCHIVO_USUARIOS.exists():
-        try:
-            with open(ARCHIVO_USUARIOS, "r", encoding="utf-8") as f:
-                USUARIOS_REGISTRADOS.update(json.load(f))
+    try:
+        datos = _leer_guardado(ARCHIVO_USUARIOS)
+        if datos is not None:
+            USUARIOS_REGISTRADOS.update(datos)
             print(f"[arranque] {len(USUARIOS_REGISTRADOS)} usuario(s) registrados recuperados", flush=True)
-        except Exception as e:
-            print(f"[arranque] no se pudo leer usuarios_registrados.json: {e}", flush=True)
+    except Exception as e:
+        print(f"[arranque] no se pudo leer usuarios_registrados.json: {e}", flush=True)
 
 
 def _guardar_usuarios_disco():
@@ -231,13 +381,13 @@ def _guardar_usuarios_disco():
 
 def _cargar_historial_disco():
     global HISTORIAL_TERMINADOS
-    if ARCHIVO_HISTORIAL.exists():
-        try:
-            with open(ARCHIVO_HISTORIAL, "r", encoding="utf-8") as f:
-                HISTORIAL_TERMINADOS.extend(json.load(f))
+    try:
+        datos = _leer_guardado(ARCHIVO_HISTORIAL)
+        if datos is not None:
+            HISTORIAL_TERMINADOS.extend(datos)
             print(f"[arranque] {len(HISTORIAL_TERMINADOS)} entrada(s) de historial recuperadas", flush=True)
-        except Exception as e:
-            print(f"[arranque] no se pudo leer historial_terminados.json: {e}", flush=True)
+    except Exception as e:
+        print(f"[arranque] no se pudo leer historial_terminados.json: {e}", flush=True)
 
 
 def _guardar_historial_disco():
@@ -1333,8 +1483,8 @@ def _guardar_versiones_disco():
 
 def _cargar_versiones_disco():
     try:
-        if ARCHIVO_VERSIONES.exists():
-            d = json.loads(ARCHIVO_VERSIONES.read_text(encoding="utf-8"))
+        d = _leer_guardado(ARCHIVO_VERSIONES)
+        if d is not None:
             FUENTES_VERSION.update(d.get("fuentes") or {})
             AVISO_VERSION.update(d.get("aviso") or {})
             _ULTIMA_PUBLICADA["version"] = d.get("publicada") or ""
@@ -1484,8 +1634,9 @@ _PALABRAS_REINICIAR = ("/reiniciar", "reinicia el proceso", "reiniciar el proces
 
 def _cargar_ordenes_disco():
     try:
-        if ARCHIVO_ORDENES.exists():
-            ORDENES.update(json.loads(ARCHIVO_ORDENES.read_text(encoding="utf-8")))
+        datos = _leer_guardado(ARCHIVO_ORDENES)
+        if datos is not None:
+            ORDENES.update(datos)
     except Exception as e:
         print(f"[telegram] no se pudieron cargar las órdenes: {e}", flush=True)
 
@@ -1774,7 +1925,8 @@ def salud():
         "lotes_en_memoria": len(LOTES),
         "repo_extractor": REPO_EXTRACTOR,
         "ultima_version_extractor": _ULTIMA_PUBLICADA["version"] or None,
-        "datos_persistentes": DATOS_PERSISTENTES,
+        "datos_persistentes": bool(DATOS_PERSISTENTES or _DB["ok"]),
+        "base_de_datos": _estado_base_de_datos(),
         "pcs_conocidos": len(FUENTES_VERSION),
         "pcs_con_version": sum(1 for d in FUENTES_VERSION.values() if d.get("version")),
     })

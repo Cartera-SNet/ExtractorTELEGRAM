@@ -29,6 +29,7 @@ A **todos** los registrados les llegan, sin preguntar:
 | `TELEGRAM_BOT_TOKEN` | El token que te dio @BotFather |
 | `TELEGRAM_CHAT_ID` | (opcional, solo para quien ya la tenía antes) Tu chat_id personal -- se registra automáticamente al arrancar, sin necesidad de volver a escribir `/start`. Las personas nuevas no necesitan esta variable: les basta con escribirle `/start` al bot desde su propio Telegram. |
 | `TELEGRAM_AVISO_TOKEN` | Una clave inventada por ti (ej. una contraseña larga cualquiera) — la vas a usar también en el Extractor |
+| `DATABASE_URL` | (opcional, recomendado) la dirección de la base de datos Neon; con ella el bot no olvida nada y **no necesitas Volume**. Ver sección 11 |
 | `UMBRAL_ERRORES_ALERTA` | (opcional) porcentaje de error a partir del cual el aviso se marca como alerta. Por defecto 20 |
 
 💤 **Modo ahorro (se duerme solo):** `railway.json` trae `sleepApplication: true`. Si pasan unos 5 a 10 minutos sin tráfico, Railway duerme el bot; cuando alguien le escribe en Telegram o un Extractor le avisa, despierta solo. Mientras un lote corre, el Extractor le avisa cada 2 minutos y el bot se queda despierto. Ver la sección 10.
@@ -211,6 +212,8 @@ La primera vez que un PC se reporta (con un aviso o con su consulta de órdenes)
 Los avisos de versión empiezan cuando publiques el release **v1.2.1** del Extractor y los PC (ya con v1.2.1) empiecen a reportar.
 
 ## 9. Que el bot no olvide nada al subir un zip (Volume de Railway)
+_(Si usas la base Neon de la sección 11, **no necesitas el Volume**.)_
+
 Railway **borra los archivos del servicio cada vez que subes un zip**. Sin hacer nada, el bot olvida los lotes, el historial, los PC y
 **las personas registradas** (todos tendrían que escribir `/start` otra vez). Para evitarlo:
 
@@ -236,13 +239,36 @@ Si en los registros del bot sale un error de permisos al guardar, agrega la vari
 | Un Extractor manda un aviso | Se despierta. Si el primer intento falla por el arranque, el siguiente aviso (máximo 2 minutos después) sí entra. |
 
 **Hazlo así (en este orden):**
-1. Crea primero el Volume (sección 9). Sin Volume, al dormirse el bot puede perder lo que tenía en memoria y los archivos de estado.
+1. Conecta primero la base Neon (sección 11) o crea el Volume (sección 9). Sin ninguno de los dos, al dormirse el bot puede perder lo que tenía en memoria y los archivos de estado.
 2. Sube este zip: el cambio solo se aplica con un despliegue nuevo.
 3. Comprueba en Railway que el servicio diga que está en modo Serverless / puede dormir, y mira que 10 minutos después de que no pase nada aparezca como dormido.
 
 **Para que de verdad se duerma:** no pongas ningún monitor que visite la dirección del bot cada pocos minutos (tipo UptimeRobot): eso lo mantiene despierto.
 **Para volver a dejarlo siempre despierto:** pon `"sleepApplication": false` en `railway.json` y sube de nuevo.
 El bot no tiene ningún hilo ni temporizador propio que lo mantenga despierto: las revisiones (lote atascado, versión nueva) se hacen cuando llega un aviso o una consulta.
+
+## 11. Base de datos Neon: que el bot no olvide nada (reemplaza al Volume)
+Puedes usar **la misma base Neon** que ya usa el bot del Armador. El bot del Extractor guarda lo suyo en un **esquema propio llamado `extractor`** (una tabla `extractor.estado`), así que **no se mezcla ni toca nada del Armador** (que vive en el esquema normal de la base).
+
+**Qué se guarda:** lotes y avances, PC y sus versiones, historial, órdenes y personas registradas (chat_id). **Nunca** los tokens ni las claves. Es el mismo contenido que antes iba a archivos.
+
+**Cómo activarlo (una sola vez):**
+1. En Railway abre el servicio del bot del Armador → **Variables** → copia el valor de `DATABASE_URL` (trae la contraseña de la base: no lo pegues en chats ni lo guardes en el código).
+2. Abre el servicio **ExtractorTELEGRAM** → **Variables** → **New Variable**: nombre `DATABASE_URL`, valor el que copiaste.
+3. Sube este zip (trae el conector `psycopg2-binary`). El bot crea solo el esquema y la tabla.
+4. Comprueba: abre la dirección del bot, debe decir `"base_de_datos": "conectada"` y `"datos_persistentes": true`.
+5. **No crees el Volume.** Si ya tenías uno con datos, el bot los pasa solo a la base la primera vez.
+
+| En el JSON de la dirección del bot | Significa |
+|---|---|
+| `"base_de_datos": "conectada"` | Guardando en Neon. |
+| `"base_de_datos": "con error"` | Hay `DATABASE_URL` pero la última lectura o escritura falló (revisa que el valor esté completo y la base encendida). El bot sigue con archivos y no pierde lo que ya tenía en la base. |
+| `"base_de_datos": "no configurada"` | Falta `DATABASE_URL`: funciona como antes (archivos / Volume). |
+
+**Cómo cuida el modo ahorro:** el bot no deja nunca una conexión abierta (una conexión abierta lo mantendría despierto): abre una por operación y la cierra. Las escrituras las hace un hilo que nace al guardar y termina solo.
+**Cómo cuida los datos:** si al arrancar no puede leer la base, usa los archivos y **no escribe encima** de la base hasta reiniciar, para no borrar lo que no pudo leer.
+**Para volver al sistema anterior:** borra la variable `DATABASE_URL` y sube de nuevo. Lo guardado en la base queda ahí.
+**Para quien modifique el código:** la capa está en `app.py` (funciones `_db_*`, `_escribir_json`, `_leer_guardado`). Para probarla contra una base real de pruebas (no la de producción): `TEST_DATABASE_URL=postgresql://... python -m unittest discover -s tests -v`.
 
 ## Pruebas
 ```
