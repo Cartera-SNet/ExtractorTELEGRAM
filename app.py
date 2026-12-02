@@ -149,11 +149,48 @@ USUARIOS_REGISTRADOS = set()  # conjunto de chat_id (como string)
 HISTORIAL_TERMINADOS = []  # [{fecha, hora, fuente, usuario, servidor, empresa, stats, clave_lote, detenido, error_general}, ...]
 MAX_HISTORIAL = 500
 
-ARCHIVO_ESTADO = Path(__file__).resolve().parent / "estado_lotes.json"
-ARCHIVO_USUARIOS = Path(__file__).resolve().parent / "usuarios_registrados.json"
-ARCHIVO_HISTORIAL = Path(__file__).resolve().parent / "historial_terminados.json"
-ARCHIVO_ORDENES = Path(__file__).resolve().parent / "ordenes_remotas.json"
-ARCHIVO_VERSIONES = Path(__file__).resolve().parent / "versiones_extractor.json"
+# Dónde se guardan los archivos de estado. Sin configurar, junto al código (Railway los borra al subir un zip). Con un
+# Volume de Railway conectado (variable RAILWAY_VOLUME_MOUNT_PATH, que Railway pone sola) o con BOT_DATOS_DIR, sobreviven.
+def _carpeta_de_datos():
+    base = Path(__file__).resolve().parent
+    elegida = (os.environ.get("BOT_DATOS_DIR") or os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or "").strip()
+    if not elegida:
+        return base, False
+    try:
+        carpeta = Path(elegida)
+        carpeta.mkdir(parents=True, exist_ok=True)
+        prueba = carpeta / ".escritura_ok"
+        prueba.write_text("ok", encoding="utf-8")
+        prueba.unlink()
+        return carpeta, True
+    except Exception as e:
+        print(f"[arranque] AVISO: no se puede escribir en la carpeta de datos «{elegida}» ({e}); "
+              f"se usa la carpeta del programa y los datos se perderán al subir un zip.", flush=True)
+        return base, False
+
+
+DIR_DATOS, DATOS_PERSISTENTES = _carpeta_de_datos()
+ARCHIVO_ESTADO = DIR_DATOS / "estado_lotes.json"
+ARCHIVO_USUARIOS = DIR_DATOS / "usuarios_registrados.json"
+ARCHIVO_HISTORIAL = DIR_DATOS / "historial_terminados.json"
+ARCHIVO_ORDENES = DIR_DATOS / "ordenes_remotas.json"
+ARCHIVO_VERSIONES = DIR_DATOS / "versiones_extractor.json"
+print(f"[arranque] archivos de estado en: {DIR_DATOS} ({'disco que se conserva' if DATOS_PERSISTENTES else 'se pierden al subir un zip'})", flush=True)
+
+
+def _escribir_json(ruta, objeto, **kw):
+    """Guarda en un archivo temporal y lo cambia de golpe: un corte a mitad no deja el archivo dañado."""
+    tmp = Path(str(ruta) + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(objeto, f, ensure_ascii=False, **kw)
+        os.replace(tmp, ruta)
+    except Exception:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
 
 
 def _cargar_estado_disco():
@@ -169,8 +206,7 @@ def _cargar_estado_disco():
 
 def _guardar_estado_disco():
     try:
-        with open(ARCHIVO_ESTADO, "w", encoding="utf-8") as f:
-            json.dump(LOTES, f, ensure_ascii=False, indent=2)
+        _escribir_json(ARCHIVO_ESTADO, LOTES, indent=2)
     except Exception as e:
         print(f"[estado] no se pudo guardar estado_lotes.json: {e}", flush=True)
 
@@ -188,8 +224,7 @@ def _cargar_usuarios_disco():
 
 def _guardar_usuarios_disco():
     try:
-        with open(ARCHIVO_USUARIOS, "w", encoding="utf-8") as f:
-            json.dump(sorted(USUARIOS_REGISTRADOS), f, ensure_ascii=False, indent=2)
+        _escribir_json(ARCHIVO_USUARIOS, sorted(USUARIOS_REGISTRADOS), indent=2)
     except Exception as e:
         print(f"[estado] no se pudo guardar usuarios_registrados.json: {e}", flush=True)
 
@@ -207,8 +242,7 @@ def _cargar_historial_disco():
 
 def _guardar_historial_disco():
     try:
-        with open(ARCHIVO_HISTORIAL, "w", encoding="utf-8") as f:
-            json.dump(HISTORIAL_TERMINADOS[-MAX_HISTORIAL:], f, ensure_ascii=False, indent=2)
+        _escribir_json(ARCHIVO_HISTORIAL, HISTORIAL_TERMINADOS[-MAX_HISTORIAL:], indent=2)
     except Exception as e:
         print(f"[estado] no se pudo guardar historial_terminados.json: {e}", flush=True)
 
@@ -570,7 +604,9 @@ def _formatear_duracion(segundos):
 
 
 def _generar_imagen_estado(clave_lote: str):
-    """Genera tarjeta estilo Extractor como PNG de buena calidad (foto estática)."""
+    """Tarjeta de /imagen (PNG) con el estilo de la pantalla del Extractor: robot, título y cronómetro, tres tarjetas
+    TOTAL/OK/ERROR con la línea de color arriba, y el progreso con el porcentaje grande. Se dibuja al doble de tamaño y se
+    reduce, para que los bordes salgan finos en Telegram."""
     info = LOTES.get(clave_lote)
     if not info:
         return None
@@ -584,140 +620,100 @@ def _generar_imagen_estado(clave_lote: str):
     evento = info.get("evento")
 
     inicio = info.get("_inicio_timestamp")
-    ahora = time.time()
-    transcurrido = (ahora - inicio) if inicio else 0
+    transcurrido = (time.time() - inicio) if inicio else 0
 
     restante_txt = "—"
     if inicio and total and procesados >= 1 and transcurrido >= 5:
-        velocidad = procesados / transcurrido
         restantes = max(total - procesados, 0)
-        if velocidad > 0 and restantes > 0:
-            restante_txt = "~" + _formatear_duracion(restantes / velocidad)
-        elif restantes == 0:
-            restante_txt = "0:00"
+        restante_txt = _formatear_duracion(restantes / (procesados / transcurrido)) if restantes else "00:00"
 
     if evento == "terminado":
         if info.get("detenido"):
-            estado_txt, color_estado, modo_robot = "Detenido por el usuario", (217, 119, 6), "error"
+            titulo, c_titulo = "Detenido por el usuario", (217, 119, 6)
         elif info.get("error_general"):
-            estado_txt, color_estado, modo_robot = "Terminó con error", (220, 38, 38), "error"
+            titulo, c_titulo = "Terminó con error", (185, 28, 28)
         else:
-            estado_txt, color_estado, modo_robot = "Proceso finalizado", (16, 185, 129), "done"
+            titulo, c_titulo = "Proceso finalizado", (21, 128, 61)
+        restante_txt = ""
     else:
-        estado_txt, color_estado, modo_robot = "Buscando documentos…", (99, 102, 241), "loading"
+        titulo, c_titulo = "Buscando documentos…", (15, 23, 42)
 
-    # Un poco más grande para mejor nitidez en Telegram
-    ancho, alto = 960, 460
-    c_fondo = (245, 243, 255)
-    c_tarjeta = (255, 255, 255)
-    c_borde = (226, 232, 240)
-    c_texto = (30, 41, 59)
-    c_tenue = (100, 116, 139)
-    c_accent = (99, 102, 241)
-    c_ok, c_ok_bg = (22, 163, 74), (220, 252, 231)
-    c_err, c_err_bg = (220, 38, 38), (254, 226, 226)
-    c_total_bg = (241, 245, 249)
-    c_barra_bg, c_barra = (226, 232, 240), (99, 102, 241)
-
-    f_titulo = _cargar_fuente(24, negrita=True)
-    f_negrita = _cargar_fuente(18, negrita=True)
-    f_normal = _cargar_fuente(17)
-    f_chico = _cargar_fuente(14)
-    f_stat = _cargar_fuente(28, negrita=True)
-    f_timer = _cargar_fuente(22, negrita=True)
-
-    etiqueta = _etiqueta_lote(info)
-    fuente = info.get("fuente") or "?"
-    empresa = info.get("empresa") or ""
-    sub = f"Fuente: {fuente}"
-    if empresa:
-        sub += f"  ·  {empresa}"
-
-    img = Image.new("RGB", (ancho, alto), c_fondo)
+    S = 2  # factor de dibujo (se reduce al final)
+    ancho, alto = 1100, 400
+    img = Image.new("RGB", (ancho * S, alto * S), (240, 247, 255))
     d = ImageDraw.Draw(img)
-    d.rounded_rectangle([18, 18, ancho - 18, alto - 18], radius=22, fill=c_tarjeta, outline=c_borde, width=1)
 
-    # Logo oficial de la app (izquierda)
-    logo = _cargar_logo(alto_px=168)
-    logo_ox, logo_oy = 36, 40
+    def fuente(tam, negrita=False):
+        return _cargar_fuente(tam * S, negrita=negrita)
+
+    def texto(x, y, t, f, color, alin="i"):
+        w = d.textlength(t, font=f)
+        d.text((x * S - (w if alin == "d" else w / 2 if alin == "c" else 0), y * S), t, font=f, fill=color)
+
+    def caja(x0, y0, x1, y1, radio, **kw):
+        d.rounded_rectangle([x0 * S, y0 * S, x1 * S, y1 * S], radius=radio * S, **kw)
+
+    c_texto, c_tenue, c_muy_tenue = (30, 41, 59), (100, 116, 139), (148, 163, 184)
+    caja(16, 16, ancho - 16, alto - 16, 24, fill=(255, 255, 255), outline=(219, 228, 240), width=S)
+
+    # Izquierda: robot, título y cronómetro
+    logo = _cargar_logo(alto_px=128 * S)
     if logo is not None:
-        # Pegar con canal alpha sobre el fondo blanco de la tarjeta
-        if logo.mode == "RGBA":
-            img.paste(logo, (logo_ox, logo_oy), logo)
-        else:
-            img.paste(logo, (logo_ox, logo_oy))
-        centro_logo = logo_ox + logo.size[0] // 2
-        base_logo = logo_oy + logo.size[1] + 6
-    else:
-        # Respaldo: robotsito dibujado si falta el archivo del logo
-        _dibujar_robot(d, 42, 42, escala=1.0, modo=modo_robot, fase=0.0)
-        centro_logo = 42 + 60
-        base_logo = 42 + 158 + 6
+        img.paste(logo, (44 * S, 40 * S), logo)
+    texto(196, 54, titulo, fuente(26, True), c_titulo)
+    texto(196, 96, _formatear_duracion(transcurrido) if inicio else "00:00", fuente(22, True), c_tenue)
+    texto(196, 134, _etiqueta_lote(info), fuente(17, True), c_texto)
+    sub = f"Fuente: {info.get('fuente') or '?'}" + (f"  ·  {info['empresa']}" if info.get("empresa") else "")
+    texto(196, 160, sub, fuente(14), c_tenue)
+    if info.get("version"):
+        texto(196, 182, f"Extractor v{info['version']}", fuente(14), c_tenue)
 
-    timer_txt = _formatear_duracion(transcurrido) if inicio else "00:00"
-    try:
-        bbox_t = d.textbbox((0, 0), timer_txt, font=f_timer)
-        tw_t = bbox_t[2] - bbox_t[0]
-    except Exception:
-        tw_t = 70
-    d.text((centro_logo - tw_t // 2, base_logo), timer_txt, font=f_timer, fill=c_accent)
-
-    x = 230
-    y = 44
-    d.text((x, y), estado_txt, font=f_titulo, fill=color_estado)
-    y += 34
-    d.text((x, y), etiqueta, font=f_negrita, fill=c_texto)
-    y += 26
-    d.text((x, y), sub, font=f_chico, fill=c_tenue)
-    y += 32
-    barra_x0, barra_x1 = x, ancho - 44
-    barra_y0, barra_y1 = y, y + 18
-    d.rounded_rectangle([barra_x0, barra_y0, barra_x1, barra_y1], radius=9, fill=c_barra_bg)
-    if total and procesados > 0:
-        span = barra_x1 - barra_x0
-        ancho_ok = int(span * (ok / total))
-        ancho_err = int(span * (err / total))
-        if ancho_ok > 0:
-            d.rounded_rectangle([barra_x0, barra_y0, barra_x0 + max(12, ancho_ok), barra_y1], radius=9, fill=c_barra)
-        if ancho_err > 0:
-            x0e = barra_x0 + ancho_ok
-            d.rectangle([x0e, barra_y0, x0e + ancho_err, barra_y1], fill=c_err)
-    y = barra_y1 + 12
-    d.text((x, y), f"{procesados} / {total}    ({pct:.0f}%)", font=f_normal, fill=c_tenue)
-    y += 34
-    gap = 14
-    card_w = (ancho - x - 44 - gap * 2) // 3
-    card_h = 80
-    for j, (label, valor, bg, fg) in enumerate([
-        ("TOTAL", str(total), c_total_bg, c_texto),
-        ("OK", str(ok), c_ok_bg, c_ok),
-        ("ERROR", str(err), c_err_bg, c_err),
+    # Derecha: TOTAL / OK / ERROR con la línea de color arriba
+    ancho_t, hueco, alto_t, y_t = 160, 12, 124, 44
+    x_t = (ancho - 44) - (3 * ancho_t + 2 * hueco)
+    for i, (rotulo, valor, c_fondo, c_linea, c_num) in enumerate([
+        ("TOTAL", str(total), (219, 234, 254), (59, 130, 246), (30, 58, 138)),
+        ("OK", str(ok), (220, 252, 231), (34, 197, 94), (21, 128, 61)),
+        ("ERROR", str(err), (254, 226, 226), (239, 68, 68), (185, 28, 28)),
     ]):
-        cx = x + j * (card_w + gap)
-        d.rounded_rectangle([cx, y, cx + card_w, y + card_h], radius=14, fill=bg)
-        try:
-            bb = d.textbbox((0, 0), valor, font=f_stat)
-            tw = bb[2] - bb[0]
-        except Exception:
-            tw = len(valor) * 15
-        d.text((cx + (card_w - tw) // 2, y + 12), valor, font=f_stat, fill=fg)
-        try:
-            bb2 = d.textbbox((0, 0), label, font=f_chico)
-            tw2 = bb2[2] - bb2[0]
-        except Exception:
-            tw2 = len(label) * 8
-        d.text((cx + (card_w - tw2) // 2, y + 50), label, font=f_chico, fill=c_tenue)
-    y += card_h + 18
-    d.rounded_rectangle([x, y, ancho - 44, y + 44], radius=12, fill=(248, 250, 252), outline=c_borde, width=1)
-    d.text((x + 16, y + 12), f"Transcurrido: {_formatear_duracion(transcurrido)}", font=f_normal, fill=c_texto)
-    d.text((x + 300, y + 12), f"Estimado restante: {restante_txt}", font=f_normal, fill=c_tenue)
+        x = x_t + i * (ancho_t + hueco)
+        caja(x, y_t, x + ancho_t, y_t + alto_t, 16, fill=c_linea)
+        caja(x, y_t + 5, x + ancho_t, y_t + alto_t, 16, fill=c_fondo)
+        texto(x + ancho_t / 2, y_t + 30, valor, fuente(44, True), c_num, "c")
+        texto(x + ancho_t / 2, y_t + 92, rotulo, fuente(15, True), (71, 85, 105), "c")
 
+    # Abajo: progreso
+    y = 232
+    texto(60, y, "PROGRESO", fuente(14, True), c_tenue)
+    texto(ancho - 60, y - 14, f"{pct:.0f}%", fuente(34, True), (21, 128, 61), "d")
+    bx0, bx1, by0, by1 = 60, ancho - 60, y + 28, y + 46
+    caja(bx0, by0, bx1, by1, 9, fill=(219, 234, 254))
+    if total and procesados > 0:
+        span = bx1 - bx0
+        w_ok = max(18, int(span * ok / total)) if ok else 0
+        w_err = max(10, int(span * err / total)) if err else 0
+        c_verde, c_rojo = (34, 197, 94), (239, 68, 68)
+        if w_ok and w_err:
+            xe = bx0 + w_ok
+            d.rounded_rectangle([bx0 * S, by0 * S, xe * S, by1 * S], radius=8 * S, fill=c_verde, corners=(True, False, False, True))
+            d.rounded_rectangle([xe * S, by0 * S, (xe + w_err) * S, by1 * S], radius=8 * S, fill=c_rojo, corners=(False, True, True, False))
+        elif w_ok:
+            caja(bx0, by0, bx0 + w_ok, by1, 9, fill=c_verde)
+        elif w_err:
+            caja(bx0, by0, bx0 + w_err, by1, 9, fill=c_rojo)
+    texto(60, by1 + 14, f"{procesados} / {total}", fuente(19, True), c_texto)
+    if restante_txt not in ("", "—"):
+        texto(ancho - 60, by1 + 14, restante_txt, fuente(19), c_tenue, "d")
+        texto(ancho - 60, by1 + 40, "tiempo restante estimado", fuente(12), c_muy_tenue, "d")
+    elif restante_txt == "—":
+        texto(ancho - 60, by1 + 14, "—", fuente(19), c_tenue, "d")
+    if info.get("_ultima_actualizacion"):
+        texto(60, alto - 54, f"Última actualización: {info['_ultima_actualizacion']}", fuente(12), c_muy_tenue)
+
+    img = img.resize((ancho, alto), Image.Resampling.LANCZOS)
     buffer = io.BytesIO()
-    # PNG sin optimizar de más: buena calidad en Telegram
     img.save(buffer, format="PNG", compress_level=3)
-    buffer.seek(0)
-    return buffer.read()
-
+    return buffer.getvalue()
 
 
 def _texto_tiempo_estimado(info: dict) -> str:
@@ -1329,8 +1325,8 @@ def _version_tupla(texto):
 
 def _guardar_versiones_disco():
     try:
-        ARCHIVO_VERSIONES.write_text(json.dumps({"fuentes": FUENTES_VERSION, "aviso": AVISO_VERSION,
-                                                 "publicada": _ULTIMA_PUBLICADA["version"]}, ensure_ascii=False), encoding="utf-8")
+        _escribir_json(ARCHIVO_VERSIONES, {"fuentes": FUENTES_VERSION, "aviso": AVISO_VERSION,
+                                           "publicada": _ULTIMA_PUBLICADA["version"]})
     except Exception as e:
         print(f"[versiones] no se pudo guardar versiones_extractor.json: {e}", flush=True)
 
@@ -1497,7 +1493,7 @@ def _cargar_ordenes_disco():
 def _guardar_ordenes_disco():
     try:
         recientes = {k: v for k, v in ORDENES.items() if time.time() - v.get("ts", 0) < 86400}
-        ARCHIVO_ORDENES.write_text(json.dumps(recientes, ensure_ascii=False), encoding="utf-8")
+        _escribir_json(ARCHIVO_ORDENES, recientes)
     except Exception as e:
         print(f"[telegram] no se pudieron guardar las órdenes: {e}", flush=True)
 
@@ -1778,6 +1774,7 @@ def salud():
         "lotes_en_memoria": len(LOTES),
         "repo_extractor": REPO_EXTRACTOR,
         "ultima_version_extractor": _ULTIMA_PUBLICADA["version"] or None,
+        "datos_persistentes": DATOS_PERSISTENTES,
         "pcs_conocidos": len(FUENTES_VERSION),
         "pcs_con_version": sum(1 for d in FUENTES_VERSION.values() if d.get("version")),
     })

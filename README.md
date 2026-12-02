@@ -116,7 +116,7 @@ distinto en cada una, para identificarlas).
 - `/imagen` (o "mándame una imagen") — una tarjeta tipo dashboard con la barra de
   progreso, OK/Error y tiempo estimado, generada con los mismos datos de `/estado` —
   **no** es una captura de pantalla del Extractor (eso no es posible desde aquí), es un
-  gráfico.
+  gráfico, con el estilo de la pantalla del Extractor (robot, título y cronómetro, tarjetas TOTAL/OK/ERROR y barra de progreso con el porcentaje grande). Si el Extractor manda su versión (v1.2.1 o más nueva), también se muestra.
 - Si un lote lleva más de `UMBRAL_ATASCADO_MINUTOS` (por defecto 20) sin reportar
   ningún avance nuevo, el bot avisa que posiblemente se atascó — sin spamear, solo una
   vez por atasco (si se destraba y se vuelve a atascar después, puede avisar de nuevo).
@@ -211,6 +211,21 @@ La primera vez que un PC se reporta (con un aviso o con su consulta de órdenes)
 
 **Al actualizar el bot:** sube la carpeta a Railway; no hace falta tocar variables ni volver a abrir `/configurar-webhook`.
 Los avisos de versión empiezan cuando publiques el release **v1.2.1** del Extractor y los PC (ya con v1.2.1) empiecen a reportar.
+
+## 9. Que el bot no olvide nada al subir un zip (Volume de Railway)
+Railway **borra los archivos del servicio cada vez que subes un zip**. Sin hacer nada, el bot olvida los lotes, el historial, los PC y
+**las personas registradas** (todos tendrían que escribir `/start` otra vez). Para evitarlo:
+
+1. En Railway crea el Volume: con `Ctrl+K` (o `⌘K` en Mac) busca la opción de **Volume**, o haz clic derecho en el espacio vacío del proyecto y elige la opción de volumen. Cuando te pregunte, elige el servicio del bot (**ExtractorTELEGRAM**) y, como ruta de montaje (*mount path*), pon `/data`.
+2. Sube este zip. **No hace falta ninguna variable**: Railway pone `RAILWAY_VOLUME_MOUNT_PATH` solo y el bot la usa.
+   (Si prefieres otra carpeta, define `BOT_DATOS_DIR`; esa manda sobre la de Railway.)
+3. Comprueba: abre la dirección del bot, debe decir `"datos_persistentes": true`. Escríbele `/start`, sube otro zip y mira que sigues registrado.
+
+Sin Volume todo funciona como siempre (solo que se pierde al subir un zip). Si la carpeta no se puede escribir, el bot lo avisa en sus registros y usa la de siempre.
+Los archivos se guardan de forma segura (archivo temporal y cambio de golpe), así un corte a mitad no los daña. Solo se guardan lotes, avances, historial, órdenes,
+personas (chat_id) y nombres/versiones de PC; **nunca** los tokens ni las claves.
+**Importante con un Volume:** cada vez que subes el bot hay unos segundos de interrupción (Railway no puede tener dos copias con el mismo disco). Un servicio solo puede tener un Volume, y no se pueden usar réplicas.
+Si en los registros del bot sale un error de permisos al guardar, agrega la variable `RAILWAY_RUN_UID` con valor `0` y vuelve a subir.
 
 ## Pruebas
 ```
