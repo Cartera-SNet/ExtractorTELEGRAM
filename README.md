@@ -195,6 +195,13 @@ Desde el Extractor **v1.2.1**, cada PC manda su versión en los avisos y en la c
 - Un PC que no reporta hace más de 14 días no cuenta como «desactualizado». Un Extractor viejo que no manda versión sigue funcionando igual.
 - Se guarda en `versiones_extractor.json` (junto a los demás archivos de estado).
 
+### Aviso de «Nuevo PC conectado»
+La primera vez que un PC se reporta (con un aviso o con su consulta de órdenes) el bot manda a todos los registrados: **«🖥 Nuevo PC conectado — Nombre: … · Extractor: vX.Y.Z»** (si el PC tiene un Extractor anterior a la 1.2.1 lo dice). El nombre es el que el PC tiene en `FUENTE_EXTRACTOR`.
+- Se avisa **una sola vez** por nombre; actualizarse de versión no cuenta como PC nuevo.
+- Durante los **primeros 15 minutos** después de iniciar el bot solo se registran, sin avisar: al reiniciarse el servicio los PC vuelven a reportarse y no son nuevos de verdad.
+- Si Railway no conserva `versiones_extractor.json` al reiniciar, un PC que estuvo apagado puede volver a avisarse como nuevo.
+- `GET /` (la dirección del bot) muestra `pcs_conocidos` y `pcs_con_version`.
+
 | Variable (opcional) | Valor |
 |---|---|
 | `REPO_EXTRACTOR` | Repositorio de GitHub con los releases del Extractor. Por defecto `Cartera-SNet/ExtractorDDigitales` (debe ser público). |

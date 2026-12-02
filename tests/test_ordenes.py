@@ -164,7 +164,7 @@ class TestColaParaElExtractor(Base):
 
 class TestContrasenaGeneral(Base):
     """Cualquier persona puede dar órdenes si escribe la contraseña general; los admins no la necesitan."""
-    CLAVE = "P@ss2026"
+    CLAVE = "Clave-De-Prueba"
 
     def setUp(self):
         super().setUp()

@@ -69,6 +69,8 @@ REPO_EXTRACTOR = os.environ.get("REPO_EXTRACTOR", "Cartera-SNet/ExtractorDDigita
 REVISION_VERSION_CADA_MIN = float(os.environ.get("REVISION_VERSION_CADA_MIN", "60"))   # cada cuánto se consulta GitHub
 RECORDATORIO_VERSION_HORAS = float(os.environ.get("RECORDATORIO_VERSION_HORAS", "24"))  # entre recordatorios
 MAX_AVISOS_VERSION = int(os.environ.get("MAX_AVISOS_VERSION", "3"))                     # 1 aviso + recordatorios, máximo
+GRACIA_NUEVO_PC_MIN = 15   # tras (re)iniciar el bot no se avisa de «PC nuevo»: al volver todos los PC no son nuevos de verdad
+_ARRANQUE_BOT = time.time()
 DIAS_PC_ACTIVO = 14   # un PC que no reporta hace más de esto deja de contarse como «desactualizado»
 
 # ── Órdenes remotas (detener / reanudar / reiniciar un lote desde Telegram) ──
@@ -977,7 +979,7 @@ def recibir_aviso():
     if not clave_lote:
         return jsonify({"ok": False, "error": "falta clave_lote"}), 400
 
-    _registrar_version_fuente(datos.get("fuente"), datos.get("version"))
+    _registrar_y_avisar_pc(datos.get("fuente"), datos.get("version"))
     _disparar_revision_version()
 
     # Caso especial: "borrado" -- cuando alguien le da al botón "Borrar
@@ -1345,16 +1347,40 @@ def _cargar_versiones_disco():
 
 
 def _registrar_version_fuente(fuente, version):
-    """Anota qué versión corre `fuente` (si la mandó y tiene forma de versión)."""
+    """Anota que `fuente` (un PC) se reportó y qué versión corre, si la mandó y tiene forma de versión (un Extractor
+    anterior a la 1.2.1 no la manda: el PC queda anotado con versión vacía). Devuelve True si es un PC que no se conocía."""
     fuente = str(fuente or "").strip()
-    if not fuente or _version_tupla(version) is None:
-        return
-    v = ".".join(str(x) for x in _version_tupla(version))
+    if not fuente:
+        return False
+    t = _version_tupla(version)
     with LOCK:
-        previa = FUENTES_VERSION.get(fuente, {}).get("version")
+        previa = FUENTES_VERSION.get(fuente)
+        v = ".".join(str(x) for x in t) if t else (previa or {}).get("version", "")
         FUENTES_VERSION[fuente] = {"version": v, "visto": time.time()}
-        if previa != v:
+        if previa is None or previa.get("version") != v:
             _guardar_versiones_disco()
+    return previa is None
+
+
+def _avisar_pc_nuevo(fuente):
+    version = FUENTES_VERSION.get(fuente, {}).get("version") or ""
+    _enviar_a_todos(
+        f"🖥 <b>Nuevo PC conectado</b>\n\n"
+        f"Nombre: <b>{fuente}</b>\n"
+        + (f"Extractor: v{version}" if version else "Extractor: versión anterior a la 1.2.1 (no informa su versión)")
+        + "\n\nYa recibirá y mandará avisos como los demás."
+    )
+
+
+def _registrar_y_avisar_pc(fuente, version):
+    """Registra el PC y, si es nuevo, avisa a todos en un hilo aparte (no retrasa la respuesta al Extractor).
+    Durante GRACIA_NUEVO_PC_MIN minutos tras iniciar el bot solo registra: al reiniciarse puede perder la lista."""
+    es_nuevo = _registrar_version_fuente(fuente, version)
+    if es_nuevo and time.time() - _ARRANQUE_BOT >= GRACIA_NUEVO_PC_MIN * 60:
+        nombre = str(fuente).strip()
+        threading.Thread(target=_avisar_pc_nuevo, args=(nombre,), name="aviso-pc-nuevo", daemon=True).start()
+        return True
+    return False
 
 
 def _pcs_desactualizados(ultima):
@@ -1696,7 +1722,7 @@ def entregar_comandos():
     if TELEGRAM_AVISO_TOKEN and datos.get("token") != TELEGRAM_AVISO_TOKEN:
         return jsonify({"ok": False, "error": "token inválido"}), 403
     fuente = datos.get("fuente", "")
-    _registrar_version_fuente(fuente, datos.get("version"))
+    _registrar_y_avisar_pc(fuente, datos.get("version"))
     _disparar_revision_version()
     ahora = time.time()
     entregar = []
@@ -1752,7 +1778,8 @@ def salud():
         "lotes_en_memoria": len(LOTES),
         "repo_extractor": REPO_EXTRACTOR,
         "ultima_version_extractor": _ULTIMA_PUBLICADA["version"] or None,
-        "pcs_con_version": len(FUENTES_VERSION),
+        "pcs_conocidos": len(FUENTES_VERSION),
+        "pcs_con_version": sum(1 for d in FUENTES_VERSION.values() if d.get("version")),
     })
 
 
