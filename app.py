@@ -635,6 +635,27 @@ _CARPETA_STATIC = Path(__file__).resolve().parent / "static"
 _LOGO_CACHE = None
 
 
+def _logo_sin_fondo(logo):
+    """El PNG del logo trae un fondo casi blanco propio: se vuelve transparente (solo el que toca el borde, no el
+    blanco de adentro del dibujo) para que sobre la tarjeta no se note un cuadrito."""
+    try:
+        marca = (255, 0, 255)
+        rgb = logo.convert("RGB")
+        w, h = rgb.size
+        for punto in ((0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)):
+            ImageDraw.floodfill(rgb, punto, marca, thresh=14)
+        alfa = Image.new("L", (w, h), 255)
+        px_rgb, px_a = rgb.load(), alfa.load()
+        for y in range(h):
+            for x in range(w):
+                if px_rgb[x, y] == marca:
+                    px_a[x, y] = 0
+        logo.putalpha(alfa)
+    except Exception as e:
+        print(f"[telegram] no se pudo quitar el fondo del logo: {e}", flush=True)
+    return logo
+
+
 def _cargar_logo(alto_px=150):
     """Logo oficial del Extractor (PNG). Se redimensiona manteniendo proporción."""
     global _LOGO_CACHE
@@ -643,7 +664,7 @@ def _cargar_logo(alto_px=150):
         return None
     try:
         if _LOGO_CACHE is None:
-            _LOGO_CACHE = Image.open(ruta).convert("RGBA")
+            _LOGO_CACHE = _logo_sin_fondo(Image.open(ruta).convert("RGBA"))
         logo = _LOGO_CACHE.copy()
         w, h = logo.size
         if h <= 0:
@@ -753,10 +774,45 @@ def _formatear_duracion(segundos):
     return f"{m:02d}:{s:02d}"
 
 
+def _formatear_hms(segundos):
+    """Siempre HH:MM:SS (así se ve en la pantalla del Extractor)."""
+    segundos = max(0, int(segundos))
+    h, resto = divmod(segundos, 3600)
+    m, s = divmod(resto, 60)
+    return f"{h:02d}:{m:02d}:{s:02d}"
+
+
+def _curva(p0, p1, p2, p3, pasos=36):
+    """Puntos de una curva suave (Bézier) para dibujar las ondas decorativas."""
+    pts = []
+    for i in range(pasos + 1):
+        t = i / pasos
+        u = 1 - t
+        pts.append((u ** 3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t ** 3 * p3[0],
+                    u ** 3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t ** 3 * p3[1]))
+    return pts
+
+
+def _onda(tam, puntos, color, alfa_max, hacia="der", x_ini=0.0, x_fin=1.0):
+    """Capa RGBA con una onda de color que se va aclarando hacia un lado (degradado), como las de la pantalla."""
+    from PIL import ImageChops
+    w, h = tam
+    forma = Image.new("L", tam, 0)
+    ImageDraw.Draw(forma).polygon(puntos, fill=255)
+    grad = Image.linear_gradient("L").rotate(90, expand=True).resize(tam)    # 0..255 de izquierda a derecha
+    if hacia == "izq":
+        grad = grad.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    grad = grad.point(lambda v: int(alfa_max * min(1.0, max(0.0, (v / 255 - x_ini) / max(0.01, x_fin - x_ini)))))
+    capa = Image.new("RGBA", tam, color + (0,))
+    capa.putalpha(ImageChops.multiply(forma, grad))
+    return capa
+
+
 def _generar_imagen_estado(clave_lote: str):
-    """Tarjeta de /imagen (PNG) con el estilo de la pantalla del Extractor: robot, título y cronómetro, tres tarjetas
-    TOTAL/OK/ERROR con la línea de color arriba, y el progreso con el porcentaje grande. Se dibuja al doble de tamaño y se
-    reduce, para que los bordes salgan finos en Telegram."""
+    """Tarjeta de /imagen (PNG), igual a la pantalla del Extractor: logo grande, título en verde, «EMPRESA · Servidor · N Casos»,
+    tres tarjetas TOTAL/OK/ERROR, progreso con el porcentaje grande, y abajo la franja «Transcurrido | Tiempo restante». Lleva las
+    ondas verdes de las esquinas. Se dibuja al doble de tamaño y se reduce, para que los bordes salgan finos en Telegram."""
+    import math
     info = LOTES.get(clave_lote)
     if not info:
         return None
@@ -768,33 +824,38 @@ def _generar_imagen_estado(clave_lote: str):
     procesados = ok + err
     pct = (procesados / total * 100) if total else 0
     evento = info.get("evento")
+    terminado = evento == "terminado"
 
     inicio = info.get("_inicio_timestamp")
-    transcurrido = (time.time() - inicio) if inicio else 0
+    if inicio and terminado and info.get("_timestamp"):
+        transcurrido = max(0, info["_timestamp"] - inicio)     # ya terminó: el tiempo queda fijo, no sigue contando
+    else:
+        transcurrido = (time.time() - inicio) if inicio else 0
 
-    restante_txt = "—"
+    restante_txt = "calculando…"
     if inicio and total and procesados >= 1 and transcurrido >= 5:
         restantes = max(total - procesados, 0)
-        restante_txt = _formatear_duracion(restantes / (procesados / transcurrido)) if restantes else "00:00"
+        restante_txt = "~" + _formatear_hms(restantes / (procesados / transcurrido)) if restantes else "00:00:00"
 
-    if evento == "terminado":
+    c_verde_titulo = (22, 148, 52)
+    if terminado:
         if info.get("detenido"):
             titulo, c_titulo = "Detenido por el usuario", (217, 119, 6)
         elif info.get("error_general"):
             titulo, c_titulo = "Terminó con error", (185, 28, 28)
         else:
-            titulo, c_titulo = "Proceso finalizado", (21, 128, 61)
-        restante_txt = ""
+            titulo, c_titulo = "Proceso finalizado", c_verde_titulo
     else:
-        titulo, c_titulo = "Buscando documentos…", (15, 23, 42)
+        titulo, c_titulo = "Buscando documentos…", c_verde_titulo
 
     S = 2  # factor de dibujo (se reduce al final)
-    ancho, alto = 1100, 400
-    img = Image.new("RGB", (ancho * S, alto * S), (240, 247, 255))
+    ancho, alto = 1100, 495
+    fondo = (240, 246, 253)
+    img = Image.new("RGB", (ancho * S, alto * S), fondo)
     d = ImageDraw.Draw(img)
 
     def fuente(tam, negrita=False):
-        return _cargar_fuente(tam * S, negrita=negrita)
+        return _cargar_fuente(int(tam * S), negrita=negrita)
 
     def texto(x, y, t, f, color, alin="i"):
         w = d.textlength(t, font=f)
@@ -803,62 +864,128 @@ def _generar_imagen_estado(clave_lote: str):
     def caja(x0, y0, x1, y1, radio, **kw):
         d.rounded_rectangle([x0 * S, y0 * S, x1 * S, y1 * S], radius=radio * S, **kw)
 
-    c_texto, c_tenue, c_muy_tenue = (30, 41, 59), (100, 116, 139), (148, 163, 184)
-    caja(16, 16, ancho - 16, alto - 16, 24, fill=(255, 255, 255), outline=(219, 228, 240), width=S)
+    c_navy, c_tenue, c_muy_tenue = (21, 36, 84), (100, 116, 139), (148, 163, 184)
 
-    # Izquierda: robot, título y cronómetro
-    logo = _cargar_logo(alto_px=128 * S)
+    # Tarjeta blanca con sombra suave
+    from PIL import ImageFilter
+    sombra = Image.new("RGBA", img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(sombra).rounded_rectangle([20 * S, 24 * S, (ancho - 20) * S, (alto - 12) * S], radius=30 * S, fill=(40, 70, 120, 55))
+    img.paste(sombra.filter(ImageFilter.GaussianBlur(10 * S)), (0, 0), sombra.filter(ImageFilter.GaussianBlur(10 * S)))
+    cx0, cy0, cx1, cy1 = 18, 16, ancho - 18, alto - 22
+    caja(cx0, cy0, cx1, cy1, 30, fill=(255, 255, 255), outline=(222, 231, 243), width=S)
+
+    # Ondas verdes (arriba a la derecha, abajo a la derecha), recortadas a la tarjeta
+    W, H = (cx1 - cx0) * S, (cy1 - cy0) * S
+    ondas = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    def P(fx, fy):
+        return (fx * W, fy * H)
+    arriba1 = [P(0.60, 0)] + _curva(P(0.60, 0), P(0.72, 0.02), P(0.90, 0.08), P(1.0, 0.20)) + [P(1.0, 0)]
+    arriba2 = [P(0.80, 0)] + _curva(P(0.80, 0), P(0.88, 0.03), P(0.95, 0.07), P(1.0, 0.13)) + [P(1.0, 0)]
+    abajo_azul = [P(0.40, 1.0)] + _curva(P(0.40, 1.0), P(0.62, 0.99), P(0.85, 0.93), P(1.0, 0.80)) + [P(1.0, 1.0)]
+    abajo_verde = [P(0.72, 1.0)] + _curva(P(0.72, 1.0), P(0.84, 0.97), P(0.93, 0.88), P(1.0, 0.74)) + [P(1.0, 1.0)]
+    for capa in (_onda((W, H), arriba1, (74, 222, 128), 120, "der", 0.58, 1.0),
+                 _onda((W, H), arriba2, (22, 163, 74), 215, "der", 0.78, 1.0),
+                 _onda((W, H), abajo_azul, (147, 197, 253), 135, "der", 0.40, 1.0),
+                 _onda((W, H), abajo_verde, (34, 197, 94), 190, "der", 0.72, 1.0)):
+        ondas = Image.alpha_composite(ondas, capa)
+    mascara = Image.new("L", (W, H), 0)
+    ImageDraw.Draw(mascara).rounded_rectangle([0, 0, W - 1, H - 1], radius=30 * S, fill=255)
+    from PIL import ImageChops
+    ondas.putalpha(ImageChops.multiply(ondas.getchannel("A"), mascara))
+    img.paste(ondas, (cx0 * S, cy0 * S), ondas)
+    caja(cx0, cy0, cx1, cy1, 30, outline=(222, 231, 243), width=S)
+
+    # Izquierda: logo grande, título y datos del lote
+    logo = _cargar_logo(alto_px=168 * S)
     if logo is not None:
-        img.paste(logo, (44 * S, 40 * S), logo)
-    texto(196, 54, titulo, fuente(26, True), c_titulo)
-    texto(196, 96, _formatear_duracion(transcurrido) if inicio else "00:00", fuente(22, True), c_tenue)
-    texto(196, 134, _etiqueta_lote(info), fuente(17, True), c_texto)
+        img.paste(logo, (46 * S, 54 * S), logo)
+    x_txt = 232
+    texto(x_txt, 76, titulo, fuente(25, True), c_titulo)
+    etiqueta = f"{info.get('empresa') or '?'} · {info.get('servidor') or '?'} · {info.get('total_casos') or total or '?'} Casos"
+    texto(x_txt, 114, etiqueta, fuente(23, True), c_navy)
     sub = f"Fuente: {info.get('fuente') or '?'}" + (f"  ·  {info['empresa']}" if info.get("empresa") else "")
-    texto(196, 160, sub, fuente(14), c_tenue)
+    texto(x_txt, 154, sub, fuente(19), c_tenue)
     if info.get("version"):
-        texto(196, 182, f"Extractor v{info['version']}", fuente(14), c_tenue)
+        texto(x_txt, 187, f"Extractor v{info['version']}", fuente(19), c_tenue)
 
-    # Derecha: TOTAL / OK / ERROR con la línea de color arriba
-    ancho_t, hueco, alto_t, y_t = 160, 12, 124, 44
-    x_t = (ancho - 44) - (3 * ancho_t + 2 * hueco)
-    for i, (rotulo, valor, c_fondo, c_linea, c_num) in enumerate([
-        ("TOTAL", str(total), (219, 234, 254), (59, 130, 246), (30, 58, 138)),
-        ("OK", str(ok), (220, 252, 231), (34, 197, 94), (21, 128, 61)),
-        ("ERROR", str(err), (254, 226, 226), (239, 68, 68), (185, 28, 28)),
+    # Derecha: TOTAL / OK / ERROR, con degradado suave y la línea de color arriba
+    ancho_t, hueco, alto_t, y_t = 164, 12, 130, 60
+    x_t = (ancho - 29) - (3 * ancho_t + 2 * hueco)
+    for i, (rotulo, valor, c_arr, c_aba, c_linea, c_num, c_rot) in enumerate([
+        ("TOTAL", str(total), (226, 238, 255), (206, 225, 252), (59, 130, 246), (28, 62, 148), (21, 36, 84)),
+        ("OK", str(ok), (226, 250, 233), (204, 244, 217), (34, 197, 94), (21, 128, 61), (21, 128, 61)),
+        ("ERROR", str(err), (255, 232, 232), (253, 212, 212), (239, 68, 68), (185, 28, 28), (92, 64, 82)),
     ]):
         x = x_t + i * (ancho_t + hueco)
-        caja(x, y_t, x + ancho_t, y_t + alto_t, 16, fill=c_linea)
-        caja(x, y_t + 5, x + ancho_t, y_t + alto_t, 16, fill=c_fondo)
-        texto(x + ancho_t / 2, y_t + 30, valor, fuente(44, True), c_num, "c")
-        texto(x + ancho_t / 2, y_t + 92, rotulo, fuente(15, True), (71, 85, 105), "c")
+        caja(x, y_t, x + ancho_t, y_t + alto_t, 20, fill=c_linea)
+        # degradado vertical dentro de la tarjeta (debajo de la línea de color)
+        tarj = Image.new("RGB", (ancho_t * S, (alto_t - 5) * S))
+        td = ImageDraw.Draw(tarj)
+        for yy in range(tarj.size[1]):
+            f = yy / max(1, tarj.size[1] - 1)
+            td.line([(0, yy), (tarj.size[0], yy)], fill=tuple(int(a + (b - a) * f) for a, b in zip(c_arr, c_aba)))
+        m = Image.new("L", tarj.size, 0)
+        ImageDraw.Draw(m).rounded_rectangle([0, 0, tarj.size[0] - 1, tarj.size[1] - 1], radius=20 * S, fill=255)
+        img.paste(tarj, (x * S, (y_t + 5) * S), m)
+        texto(x + ancho_t / 2, y_t + 22, valor, fuente(49, True), c_num, "c")
+        texto(x + ancho_t / 2, y_t + 92, rotulo, fuente(18, True), c_rot, "c")
 
-    # Abajo: progreso
-    y = 232
-    texto(60, y, "PROGRESO", fuente(14, True), c_tenue)
-    texto(ancho - 60, y - 14, f"{pct:.0f}%", fuente(34, True), (21, 128, 61), "d")
-    bx0, bx1, by0, by1 = 60, ancho - 60, y + 28, y + 46
-    caja(bx0, by0, bx1, by1, 9, fill=(219, 234, 254))
+    # Progreso
+    y = 246
+    texto(60, y + 2, "PROGRESO", fuente(18, True), (82, 96, 125))
+    texto(ancho - 60, y - 20, f"{pct:.0f}%", fuente(37, True), (21, 140, 61), "d")
+    bx0, bx1, by0, by1 = 60, ancho - 60, y + 32, y + 58
+    caja(bx0, by0, bx1, by1, 13, fill=(214, 228, 250))
     if total and procesados > 0:
         span = bx1 - bx0
-        w_ok = max(18, int(span * ok / total)) if ok else 0
-        w_err = max(10, int(span * err / total)) if err else 0
-        c_verde, c_rojo = (34, 197, 94), (239, 68, 68)
+        w_ok = max(26, int(span * ok / total)) if ok else 0
+        w_err = max(14, int(span * err / total)) if err else 0
+
+        def relleno(x0, x1, c_izq, c_der, esq):
+            """Barra con degradado de izquierda a derecha y puntas redondeadas."""
+            ancho_px, alto_px = int((x1 - x0) * S), int((by1 - by0) * S)
+            grad = Image.new("RGB", (ancho_px, alto_px))
+            gd = ImageDraw.Draw(grad)
+            for xx in range(ancho_px):
+                f = xx / max(1, ancho_px - 1)
+                gd.line([(xx, 0), (xx, alto_px)], fill=tuple(int(a + (b - a) * f) for a, b in zip(c_izq, c_der)))
+            msk = Image.new("L", (ancho_px, alto_px), 0)
+            ImageDraw.Draw(msk).rounded_rectangle([0, 0, ancho_px - 1, alto_px - 1], radius=alto_px // 2 - 2, fill=255, corners=esq)
+            img.paste(grad, (int(x0 * S), int(by0 * S)), msk)
+
         if w_ok and w_err:
             xe = bx0 + w_ok
-            d.rounded_rectangle([bx0 * S, by0 * S, xe * S, by1 * S], radius=8 * S, fill=c_verde, corners=(True, False, False, True))
-            d.rounded_rectangle([xe * S, by0 * S, (xe + w_err) * S, by1 * S], radius=8 * S, fill=c_rojo, corners=(False, True, True, False))
+            relleno(bx0, xe, (22, 190, 70), (52, 211, 100), (True, False, False, True))
+            relleno(xe, xe + w_err, (239, 68, 68), (248, 113, 113), (False, True, True, False))
         elif w_ok:
-            caja(bx0, by0, bx0 + w_ok, by1, 9, fill=c_verde)
+            relleno(bx0, bx0 + w_ok, (22, 190, 70), (52, 211, 100), (True, True, True, True))
         elif w_err:
-            caja(bx0, by0, bx0 + w_err, by1, 9, fill=c_rojo)
-    texto(60, by1 + 14, f"{procesados} / {total}", fuente(19, True), c_texto)
-    if restante_txt not in ("", "—"):
-        texto(ancho - 60, by1 + 14, restante_txt, fuente(19), c_tenue, "d")
-        texto(ancho - 60, by1 + 40, "tiempo restante estimado", fuente(12), c_muy_tenue, "d")
-    elif restante_txt == "—":
-        texto(ancho - 60, by1 + 14, "—", fuente(19), c_tenue, "d")
+            relleno(bx0, bx0 + w_err, (239, 68, 68), (248, 113, 113), (True, True, True, True))
+    texto(60, by1 + 8, f"{procesados} / {total}", fuente(25, True), c_navy)
+
+    # Franja de abajo: reloj «Transcurrido» | reloj de arena «Tiempo restante»
+    fy0, fy1 = 356, 420
+    caja(40, fy0, ancho - 40, fy1, 18, fill=(246, 249, 253), outline=(234, 240, 248), width=S)
+    # reloj (círculo azul con manecillas)
+    cx, cy, r = 76, (fy0 + fy1) / 2, 16
+    d.ellipse([(cx - r) * S, (cy - r) * S, (cx + r) * S, (cy + r) * S], outline=(37, 99, 235), width=4 * S)
+    d.line([cx * S, cy * S, cx * S, (cy - 10) * S], fill=(37, 99, 235), width=3 * S)
+    d.line([cx * S, cy * S, (cx + 8) * S, (cy + 4) * S], fill=(37, 99, 235), width=3 * S)
+    t1 = f"Transcurrido: {_formatear_duracion(transcurrido) if inicio else '00:00'}"
+    texto(104, cy - 14, t1, fuente(21), c_navy)
+    if not terminado:
+        x_sep = 104 + d.textlength(t1, font=fuente(21)) / S + 22
+        d.line([x_sep * S, (fy0 + 16) * S, x_sep * S, (fy1 - 16) * S], fill=(190, 200, 215), width=2 * S)
+        # reloj de arena (verde)
+        hx = x_sep + 38
+        verde = (22, 163, 74)
+        d.rectangle([(hx - 14) * S, (cy - 18) * S, (hx + 14) * S, (cy - 14) * S], fill=verde)
+        d.rectangle([(hx - 14) * S, (cy + 14) * S, (hx + 14) * S, (cy + 18) * S], fill=verde)
+        d.polygon([((hx - 11) * S, (cy - 14) * S), ((hx + 11) * S, (cy - 14) * S), (hx * S, cy * S)], outline=verde, fill=(220, 252, 231))
+        d.polygon([(hx * S, cy * S), ((hx + 11) * S, (cy + 14) * S), ((hx - 11) * S, (cy + 14) * S)], fill=verde)
+        texto(hx + 24, cy - 14, f"Tiempo restante: {restante_txt}", fuente(21), c_navy)
     if info.get("_ultima_actualizacion"):
-        texto(60, alto - 54, f"Última actualización: {info['_ultima_actualizacion']}", fuente(12), c_muy_tenue)
+        texto(60, alto - 66, f"Última actualización: {info['_ultima_actualizacion']}", fuente(12), c_muy_tenue)
 
     img = img.resize((ancho, alto), Image.Resampling.LANCZOS)
     buffer = io.BytesIO()

@@ -115,7 +115,7 @@ distinto en cada una, para identificarlas).
 - `/imagen` (o "mándame una imagen") — una tarjeta tipo dashboard con la barra de
   progreso, OK/Error y tiempo estimado, generada con los mismos datos de `/estado` —
   **no** es una captura de pantalla del Extractor (eso no es posible desde aquí), es un
-  gráfico, con el estilo de la pantalla del Extractor (robot, título y cronómetro, tarjetas TOTAL/OK/ERROR y barra de progreso con el porcentaje grande). Si el Extractor manda su versión (v1.2.1 o más nueva), también se muestra.
+  gráfico, con el mismo diseño de la pantalla del Extractor (v5): logo grande, título en verde, «EMPRESA · Servidor · N Casos», tarjetas TOTAL/OK/ERROR, barra de progreso con el porcentaje grande, ondas verdes en las esquinas y abajo la franja **«Transcurrido | Tiempo restante»**. Si el Extractor manda su versión (v1.2.1 o más nueva), también se muestra. Cuando el lote ya terminó (o se detuvo) la franja solo muestra el tiempo que duró, y ese tiempo queda fijo aunque pidas la imagen más tarde. El «tiempo restante» sigue siendo la cuenta simple del bot (casos hechos entre tiempo transcurrido); mientras no haya al menos un caso terminado y 5 segundos dice «calculando…». La imagen mide 1100×495.
 - Si un lote lleva más de `UMBRAL_ATASCADO_MINUTOS` (por defecto 20) sin reportar
   ningún avance nuevo, el bot avisa que posiblemente se atascó — sin spamear, solo una
   vez por atasco (si se destraba y se vuelve a atascar después, puede avisar de nuevo).
