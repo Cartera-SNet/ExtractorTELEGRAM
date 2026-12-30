@@ -3,6 +3,7 @@
 Con TEST_DATABASE_URL prueba también que quede en una base real y no se lea.  python -m unittest discover -s tests -v"""
 import json, os, time, unittest
 from unittest import mock
+import sys; sys.path.insert(0, os.path.dirname(__file__))
 from test_consultas import Base, bot, b64
 
 HV, HB = "a" * 32, "b" * 32
@@ -128,15 +129,16 @@ class TestPedirLaFoto(BaseClave):
 
 
 class TestFotoAlDetenerse(BaseClave):
-    def parar(self, fuente): return self.c.post("/foto-parada", json={"token": "clave", "fuente": fuente, "motivo": "Lo detuvo una persona.", "detenido": True, "archivo_b64": b64(b"JPG")})
+    def test_si_para_solo_la_foto_llega_aunque_tenga_clave(self):
+        self.poner(); r = self.c.post("/foto-parada", json={"token": "clave", "fuente": "PC VICTOR", "motivo": "Error: x", "detenido": False, "archivo_b64": b64(b"JPG")})
+        self.assertTrue(r.get_json()["ok"]); self.assertEqual({f[0] for f in self.fotos}, {"111", "222", "333", "999"})
 
-    def test_con_clave_llega_el_aviso_sin_la_foto(self):
-        self.poner(); self.assertTrue(self.parar("PC VICTOR").get_json()["ok"]); self.assertEqual(self.fotos, [])
-        self.assertEqual({e[0] for e in self.enviados}, {"111", "222"}); texto, boton = self.enviados[-1][1], self.enviados[-1][2][0]
-        self.assertIn("se detuvo", texto); self.boton(222, boton[1]); self.assertIn("Escribe la clave", self.enviados[-1][1])
-
-    def test_sin_clave_como_antes(self):
-        self.parar("PC-B"); self.assertEqual(len(self.fotos), 2)
+    def test_si_lo_detuvo_una_persona_hay_boton_y_pide_la_clave(self):
+        self.poner(); self.c.post("/aviso", json={"token": "clave", "evento": "terminado", "detenido": True, "clave_lote": "L" * 16, "fuente": "PC VICTOR", "stats": {"total": 9, "ok": 2, "err": 0}})
+        self.assertEqual(self.fotos, []); self.assertEqual({e[0] for e in self.enviados}, {"111", "222", "333", "999"}); texto, boton = self.enviados[-1][1], self.enviados[-1][2][0]
+        self.assertIn("detenido", texto); self.boton(222, boton[1]); self.assertIn("Escribe la clave", self.enviados[-1][1])
+        self.boton(333, boton[1]); self.assertIn("contraseña", self.enviados[-1][1]); self.hablar(333, "secreta"); self.assertIn("Escribe la clave", self.enviados[-1][1])
+        self.hablar(333, "4821"); self.assertEqual(self.fotos_pedidas(), ["PC VICTOR"])
 
     def test_pc_privado_vale_hasta_que_tenga_clave(self):
         with mock.patch.object(bot, "PC_PRIVADO", {"PC VICTOR"}):

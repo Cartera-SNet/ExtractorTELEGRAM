@@ -169,7 +169,7 @@ class TestContrasenaGeneral(Base):
     def setUp(self):
         super().setUp()
         bot.TELEGRAM_CLAVE_ORDENES = self.CLAVE
-        self.borrados = []
+        self.borrados = []; bot.USUARIOS_REGISTRADOS.update({"999", "888"})      # ya estaban en el bot
         self.p3 = mock.patch.object(bot, "_borrar_mensaje", lambda chat, mid: self.borrados.append((str(chat), mid)))
         self.p3.start()
         self.lote()
@@ -265,7 +265,7 @@ class TestWebhookSecretoYAvisos(Base):
     def test_aviso_terminado_muestra_pendientes_y_no_reenvia_excel(self):
         enviados_docs = []
         with mock.patch.object(bot, "_enviar_documento_a_todos", lambda nombre, cont, pie="": enviados_docs.append((nombre, cont, pie))), \
-             mock.patch.object(bot, "_enviar_a_todos", lambda texto: self.enviados.append(("todos", texto, None))):
+             mock.patch.object(bot, "_enviar_a_todos", lambda texto, botones=None: self.enviados.append(("todos", texto, None))):
             self.c.post("/aviso", json={
                 "token": "clave", "evento": "terminado", "clave_lote": "L9", "fuente": "PC-A", "empresa": "CMB", "servidor": "Bahia",
                 "total_casos": 10, "stats": {"total": 10, "ok": 8, "err": 2}, "modo_busqueda": "solo empresa logueada",

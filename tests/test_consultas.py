@@ -29,7 +29,7 @@ class Base(unittest.TestCase):
         for p in self.parches: p.start()
         for d in (bot.LOTES, bot.ORDENES, bot.ESPERA_CLAVE, bot.INTENTOS_CLAVE, bot.CONSULTA_PERMITIDA, bot.BUSQUEDAS_CASO,
                   bot.FUENTES_VERSION, bot._ULTIMA_FOTO_PARADA, bot.NOMBRES_PC): d.clear()
-        bot.HISTORIAL_TERMINADOS.clear()
+        bot.HISTORIAL_TERMINADOS.clear(); bot.USUARIOS_REGISTRADOS.clear(); bot.USUARIOS_REGISTRADOS.update({"111", "222", "333", "999"})
         self.c = bot.app.test_client()
         self.pc("PC-A"); self.lote(L1, "PC-A")
 
@@ -163,12 +163,18 @@ class TestCaso(Base):
 
 class TestFotoDeParada(Base):
     def mandar(self, token="clave", **k):
-        return self.c.post("/foto-parada", json={"token": token, "fuente": "PC-A", "motivo": "Lo detuvo una persona.", "detenido": True, "archivo_b64": b64(b"JPG"), **k})
+        return self.c.post("/foto-parada", json={"token": token, "fuente": "PC-A", "motivo": "Error: se cayó la red.", "detenido": False, "archivo_b64": b64(b"JPG"), **k})
 
-    def test_solo_a_administradores_y_una_por_minuto(self):
-        bot.USUARIOS_REGISTRADOS.update({"111", "555"}); bot.CONSULTA_PERMITIDA["999"] = time.time() + 99
+    def test_si_para_solo_llega_a_todos_y_una_por_minuto(self):
         self.assertTrue(self.mandar().get_json()["ok"]); self.assertTrue(self.mandar().get_json()["omitida"])
-        self.assertEqual([f[0] for f in self.fotos], ["111"]); self.assertIn("Lo detuvo una persona.", self.fotos[0][2])
+        self.assertEqual(sorted(f[0] for f in self.fotos), ["111", "222", "333", "999"]); self.assertIn("se detuvo solo", self.fotos[0][2]); self.assertIn("se cayó la red", self.fotos[0][2])
+
+    def test_si_la_detuvo_una_persona_no_se_manda(self):
+        self.assertTrue(self.mandar(detenido=True).get_json()["omitida"]); self.assertEqual((self.fotos, self.enviados), ([], []))
+
+    def test_sin_contrasena_en_railway_solo_a_los_administradores(self):
+        with mock.patch.object(bot, "TELEGRAM_CLAVE_ORDENES", ""): self.mandar()
+        self.assertEqual([f[0] for f in self.fotos], ["111"])
 
     def test_exige_la_clave_y_una_foto(self):
         self.assertEqual(self.mandar(token="x").status_code, 403); self.assertEqual(self.mandar(archivo_b64="@@").status_code, 400)
@@ -185,7 +191,7 @@ class TestPcPrivado(Base):
         bot.CONSULTA_PERMITIDA["333"] = time.time() + 999
         self.pc("PC VICTOR"); self.pc("PC-B"); self.lote(L2, "PC VICTOR")
 
-    def parar(self, fuente): return self.c.post("/foto-parada", json={"token": "clave", "fuente": fuente, "motivo": "x", "detenido": True, "archivo_b64": b64(b"JPG")})
+    def parar(self, fuente): return self.c.post("/foto-parada", json={"token": "clave", "fuente": fuente, "motivo": "x", "detenido": False, "archivo_b64": b64(b"JPG")})
     def pcs_en_botones(self): return {t for t, _ in self.enviados[-1][2]}
 
     def test_el_dueno_la_ve_y_puede_pedir_las_demas(self):
@@ -201,9 +207,8 @@ class TestPcPrivado(Base):
         self.assertEqual(bot.ORDENES, {})
         self.hablar(222, "/pantalla pc-b"); (o,) = bot.ORDENES.values(); self.assertEqual(o["fuente"], "PC-B")
 
-    def test_la_foto_al_detenerse_va_solo_al_dueno(self):
-        self.parar("PC VICTOR"); self.assertEqual([f[0] for f in self.fotos], ["111"])
-        self.parar("PC-B"); self.assertEqual(sorted(f[0] for f in self.fotos[1:]), ["111", "222"])
+    def test_si_para_solo_la_foto_va_a_todos_tambien_la_del_privado(self):
+        self.parar("PC VICTOR"); self.assertEqual({f[0] for f in self.fotos}, {"111", "222", "333", "999"})
 
     def test_cambiarle_el_nombre_o_usar_el_id_no_la_abre(self):
         bot.NOMBRES_PC["PC VICTOR"] = "OTRO NOMBRE"
@@ -215,7 +220,6 @@ class TestPcPrivado(Base):
     def test_sin_dueno_no_la_ve_nadie_y_lo_demas_sigue_igual(self):
         with mock.patch.object(bot, "TELEGRAM_CHAT_ID", ""):
             self.hablar(111, "/pantalla victor"); self.assertIn("privado", self.enviados[-1][1])
-            self.parar("PC VICTOR"); self.assertEqual(self.fotos, [])
         self.hablar(222, "/errores victor"); (o,) = bot.ORDENES.values(); self.assertEqual((o["fuente"], o["comando"]), ("PC VICTOR", "errores"))
 
     def test_el_nombre_se_reconoce_como_lo_escriban(self):

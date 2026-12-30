@@ -46,6 +46,7 @@ import hashlib
 import hmac
 import secrets
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 
@@ -742,10 +743,28 @@ def _enviar_mensaje(chat_id, texto: str, botones=None):
         print(f"[telegram] error enviando mensaje a {chat_id}: {e}", flush=True)
 
 
-def _enviar_a_todos(texto: str):
+def _destinos_fotos() -> list:
+    """A quién le llegan las fotos automáticas: a todo el que está en el bot. Si no hay contraseña para entrar
+    (TELEGRAM_CLAVE_ORDENES), cualquiera podría registrarse, así que solo a los administradores."""
+    with LOCK:
+        todos = set(USUARIOS_REGISTRADOS) if TELEGRAM_CLAVE_ORDENES else set()
+    return sorted(todos | set(TELEGRAM_ADMIN_IDS))
+
+
+def _enviar_foto_a_todos(foto: bytes, pie: str) -> bool:
+    """True si al menos una persona la recibió. Va en varios hilos: un chat que tarde no atrasa a los demás."""
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        return any(list(ex.map(lambda c: _enviar_foto(c, foto, pie), _destinos_fotos())))
+
+
+def _en_hilo(funcion, *args):
+    """Lo que habla con Telegram desde una petición del Extractor va aparte, para no hacerlo esperar."""
+    threading.Thread(target=funcion, args=args, daemon=True).start()
+
+
+def _enviar_a_todos(texto: str, botones=None):
     """Manda un mensaje AUTOMÁTICO a TODOS los chat_id registrados
-    (cualquier persona que haya escrito al bot al menos una vez:
-    /start, /estado, etc.). Si no hay nadie registrado, no hace nada."""
+    (cualquier persona que haya entrado al bot). Si no hay nadie registrado, no hace nada."""
     if not TELEGRAM_BOT_TOKEN:
         print("[telegram] no configurado, no se puede enviar a nadie:", texto[:80], flush=True)
         return
@@ -757,7 +776,7 @@ def _enviar_a_todos(texto: str):
         return
     print(f"[telegram] enviando aviso automático a {len(destinatarios)} usuario(s)", flush=True)
     for chat_id in destinatarios:
-        _enviar_mensaje(chat_id, texto)
+        _enviar_mensaje(chat_id, texto, botones=botones) if botones else _enviar_mensaje(chat_id, texto)
 
 
 def _enviar_foto(chat_id, contenido_bytes: bytes, texto_pie: str = ""):
@@ -1413,48 +1432,133 @@ def _lotes_activos_recientes(horas=48):
     return activos
 
 
+# ── ¿Se atascó? ──
+# Un proceso está atascado si pasa UMBRAL_ATASCADO_MINUTOS sin TERMINAR ningún caso, aunque el PC siga dando señales.
+#   1.º  foto de la pantalla a todos, sin pedir clave (si no se puede, un aviso que dice por qué).
+#   2.º  a los SEGUNDO_AVISO_MINUTOS sigue igual: un aviso más, sin foto, con un botón que sí pide la clave. Y no se insiste.
+#   Cuando vuelve a terminar casos se avisa, y si se atasca más adelante empieza otra vez por la foto.
+# Lo que se guarda en cada lote:  _avance = {n: casos terminados, ts: desde cuándo está en ese número}
+#                                 _atasco = {ts, orden: id de la foto pedida, avisado: ya se avisó, segundo: ya salió el 2.º}
+# No hay un reloj propio: Railway duerme el servicio cuando no hay tráfico. Se revisa cada vez que un Extractor habla con el bot.
+SEGUNDO_AVISO_MINUTOS = float(os.environ.get("SEGUNDO_AVISO_MINUTOS", "30"))
+ESPERA_FOTO_SEG = 120                  # si la foto no llega en este tiempo, se avisa sin ella
+OLVIDAR_LOTE_HORAS = 24                # un lote del que no se sabe nada hace más de esto ya no se vigila
+DATO_AUTOMATICA = "automatica"         # marca de la foto que pide el bot por su cuenta
+
+
+def _casos_hechos(info) -> int:
+    st = info.get("stats") or {}
+    try:
+        return int(st.get("ok") or 0) + int(st.get("err") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _texto_minutos(minutos) -> str:
+    m = int(minutos)
+    return f"{m} min" if m < 120 else f"{m // 60} horas"
+
+
+def _boton_pantalla(fuente):
+    return ("📷 Ver la pantalla", f"con:f:{_id_pc(fuente)}")
+
+
+def _anotar_avance(info, evento):
+    """(con LOCK tomado) Se llama con cada aviso. Devuelve el mensaje «siguió trabajando» si venía de un atasco ya avisado."""
+    if evento == "terminado":
+        info.pop("_avance", None); info.pop("_atasco", None); info.pop("_alertado_atascado", None)
+        return ""
+    n, previo = _casos_hechos(info), info.get("_avance")
+    if evento != "iniciado" and previo and previo.get("n") == n:
+        return ""
+    info["_avance"] = {"n": n, "ts": time.time()}
+    atasco, viejo = info.pop("_atasco", None) or {}, info.pop("_alertado_atascado", None)
+    if evento == "iniciado" or not previo or not (atasco.get("avisado") or viejo):
+        return ""
+    total = (info.get("stats") or {}).get("total") or info.get("total_casos") or "?"
+    return f"✅ <b>{html.escape(_nombre_pc(info.get('fuente')))}</b> siguió trabajando, ya va en {n} de {total}."
+
+
+def _texto_atasco(info, minutos, sigue=False) -> str:
+    total = (info.get("stats") or {}).get("total") or info.get("total_casos") or "?"
+    return (f"⏱ <b>{html.escape(_nombre_pc(info.get('fuente')))}</b> {'sigue' if sigue else 'está'} atascado\n"
+            f"{html.escape(str(info.get('empresa') or '?'))} · {html.escape(str(info.get('servidor') or '?'))}\n"
+            f"Lleva {_texto_minutos(minutos)} sin terminar ningún caso. Va en {_casos_hechos(info)} de {total}.")
+
+
+def _por_que_no_hay_foto(fuente) -> str:
+    d = FUENTES_VERSION.get(fuente) or {}
+    if time.time() - d.get("visto", 0) > PC_CONECTADO_SEG:
+        return "El PC no responde: puede estar apagado, suspendido, sin internet o con el programa cerrado."
+    t = _version_tupla(d.get("version"))
+    if t is None or t < VERSION_CONSULTAS:
+        return "Ese PC tiene una versión anterior del programa y no puede mandar la foto. Hay que actualizarlo."
+    return "El PC no mandó la foto."
+
+
+def _entregar_foto_atasco(orden, datos) -> bool:
+    """Llegó (o no se pudo tomar) la foto que pidió el bot: a todos, sin clave."""
+    with LOCK:
+        info = dict(LOTES.get(orden.get("clave_lote")) or {})
+        atasco = info.get("_atasco") or {}
+        if atasco.get("orden") != orden["id"] or atasco.get("avisado"):
+            return False                                          # ya siguió, terminó, o ya se avisó sin foto
+        LOTES[orden["clave_lote"]]["_atasco"]["avisado"] = True
+        _guardar_estado_disco()
+    texto = _texto_atasco(info, (time.time() - (info.get("_avance") or {}).get("ts", time.time())) / 60)
+    try:
+        foto = base64.b64decode(datos.get("archivo_b64") or "", validate=True) if datos.get("ok") else b""
+    except Exception:
+        foto = b""
+    if foto and _enviar_foto_a_todos(foto, f"{texto}\n🕐 {_ahora_colombia().strftime('%H:%M:%S')}"):
+        return True
+    motivo = html.escape(str(datos.get("mensaje") or "")[:300]) if not datos.get("ok") else ""
+    _enviar_a_todos(f"{texto}\n\n{motivo or 'El PC no mandó la foto.'}")
+    return False
+
+
 def _revisar_lotes_atascados():
-    """Revisa TODOS los lotes que siguen 'en proceso' (no terminados) y
-    avisa si alguno lleva más de UMBRAL_ATASCADO_MINUTOS sin reportar
-    ningún avance -- señal de que probablemente se congeló.
-
-    IMPORTANTE sobre cuándo se llama esto: Railway puede DORMIR este
-    servicio cuando no hay tráfico (sleepApplication=true) -- un hilo de
-    fondo con un "cada N minutos" NO serviría, porque mientras el
-    contenedor esté dormido, ningún hilo corre. Por eso esto se llama de
-    forma OPORTUNISTA, dentro de /aviso -- cada vez que CUALQUIER
-    Extractor manda un aviso (lo cual ya pasa periódicamente mientras
-    algo esté corriendo), se aprovecha ese momento -- en el que el
-    servicio ya está despierto de todas formas -- para revisar el
-    estado de TODOS los lotes, no solo el que acaba de avisar.
-
-    Para no mandar la misma alerta una y otra vez por el mismo lote
-    atascado, se marca `_alertado_atascado` en el propio registro del
-    lote -- se limpia solo cuando ese lote vuelve a mandar progreso real
-    (ver recibir_aviso), así que si se destraba solo, puede volver a
-    alertar si se vuelve a atascar más adelante."""
-    ahora = time.time()
-    con_LOCK_ya_tomado = False
-    lotes_atascados = []
+    """Mira todos los procesos en marcha y avisa lo que haga falta. Es barato: solo escribe si hay algo que avisar."""
+    ahora, pedir_foto, avisos, cambio = time.time(), [], [], False
     with LOCK:
         for clave, info in LOTES.items():
-            if info.get("evento") == "terminado":
+            if info.get("evento") == "terminado" or ahora - info.get("_timestamp", 0) > OLVIDAR_LOTE_HORAS * 3600:
                 continue
-            ts = info.get("_timestamp", 0)
-            minutos_sin_noticias = (ahora - ts) / 60
-            if minutos_sin_noticias >= UMBRAL_ATASCADO_MINUTOS and not info.get("_alertado_atascado"):
-                info["_alertado_atascado"] = True
-                lotes_atascados.append((clave, info, minutos_sin_noticias))
-        if lotes_atascados:
+            if not info.get("_avance"):                            # lote de antes de esta versión: se empieza a contar desde su último aviso
+                info["_avance"] = {"n": _casos_hechos(info), "ts": info.get("_timestamp", ahora)}
+                if info.pop("_alertado_atascado", None):
+                    info["_atasco"] = {"ts": ahora, "avisado": True, "segundo": True}
+                cambio = True
+            minutos, atasco = (ahora - info["_avance"]["ts"]) / 60, info.get("_atasco")
+            if minutos < UMBRAL_ATASCADO_MINUTOS:
+                continue
+            if not atasco:
+                info["_atasco"] = atasco = {"ts": ahora}
+                cambio = True
+                if _pc_listo(info.get("fuente"))[0]:
+                    atasco["orden"] = uuid.uuid4().hex[:8]
+                    pedir_foto.append((clave, info.get("fuente"), atasco["orden"]))
+                else:
+                    atasco["avisado"] = True
+                    avisos.append((f"{_texto_atasco(info, minutos)}\n\n{_por_que_no_hay_foto(info.get('fuente'))}", None))
+            elif not atasco.get("avisado"):
+                if ahora - atasco["ts"] > ESPERA_FOTO_SEG:          # se pidió la foto y no llegó
+                    atasco["avisado"], cambio = True, True
+                    avisos.append((f"{_texto_atasco(info, minutos)}\n\n{_por_que_no_hay_foto(info.get('fuente'))}", None))
+            elif not atasco.get("segundo") and ahora - atasco["ts"] >= SEGUNDO_AVISO_MINUTOS * 60:
+                atasco["segundo"], cambio = True, True
+                listo = _pc_listo(info.get("fuente"))[0]
+                avisos.append((_texto_atasco(info, minutos, sigue=True) + ("" if listo else f"\n\n{_por_que_no_hay_foto(info.get('fuente'))}"),
+                               [_boton_pantalla(info.get("fuente"))] if listo else None))
+        for clave, fuente, oid in pedir_foto:
+            ORDENES[oid] = {"id": oid, "comando": "pantalla", "fuente": fuente, "clave_lote": clave, "dato": DATO_AUTOMATICA, "busqueda": "",
+                            "pedido_por": "", "ts": ahora, "estado": "pendiente", "mensaje": ""}
+        if pedir_foto:
+            _guardar_ordenes_disco()
+        if cambio:
             _guardar_estado_disco()
-    for clave, info, minutos in lotes_atascados:
-        _enviar_a_todos(
-            f"⏱ <b>Posible lote atascado</b>\n\n"
-            f"<b>{_etiqueta_lote(info)}</b>\n"
-            f"Fuente: {_nombre_pc(info.get('fuente'))}\n\n"
-            f"Lleva {minutos:.0f} minutos sin reportar ningún avance nuevo "
-            f"-- si el Extractor sigue corriendo, puede valer la pena revisarlo."
-        )
+    for texto, botones in avisos:
+        _en_hilo(_enviar_a_todos, texto, botones)
 
 
 def _texto_quien_activo():
@@ -1579,17 +1683,29 @@ def recibir_aviso():
         # un campo con ese nombre); si no existía (este es el primer
         # aviso que se ve de este lote), se fija a ahora mismo.
         info["_inicio_timestamp"] = inicio_previo or time.time()
-        # Si este lote había sido marcado como "posiblemente atascado" y
-        # ahora vuelve a mandar noticias (de lo que sea: progreso o
-        # terminado), se limpia esa marca -- si se vuelve a atascar más
-        # adelante, puede volver a alertar.
-        info.pop("_alertado_atascado", None)
+        # ¿Terminó algún caso desde el último aviso? De eso depende saber si está atascado (ver _revisar_lotes_atascados).
+        siguio = _anotar_avance(info, datos.get("evento"))
+        if datos.get("evento") == "iniciado":          # un PC solo corre un proceso: si dejó otro a medias, ese ya no se vigila
+            for c, otro in LOTES.items():
+                if c != clave_lote and otro.get("fuente") == info.get("fuente") and otro.get("evento") != "terminado":
+                    otro["_avance"] = {"n": _casos_hechos(otro), "ts": time.time()}
+                    otro["_atasco"] = {"ts": time.time(), "avisado": True, "segundo": True}
+        info.pop("continua", None)                     # solo sirve para el mensaje de este aviso
         LOTES[clave_lote] = info
         _guardar_estado_disco()
+    if siguio:
+        _enviar_a_todos(siguio)
 
     # Aviso AUTOMÁTICO al INICIAR -- todos los registrados se enteran
     # sin tener que preguntar /estado.
-    if datos.get("evento") == "iniciado":
+    if datos.get("evento") == "iniciado" and datos.get("continua"):      # se actualizó con un proceso en marcha y siguió
+        _enviar_a_todos(
+            f"🔄 <b>{html.escape(_nombre_pc(info.get('fuente')))}</b> se actualizó"
+            f"{' a la v' + html.escape(str(datos.get('version'))) if datos.get('version') else ''} y siguió donde iba\n\n"
+            f"{_etiqueta_lote(info)}\n"
+            f"Va en {_casos_hechos(info)} de {(info.get('stats') or {}).get('total') or info.get('total_casos') or '?'}."
+        )
+    elif datos.get("evento") == "iniciado":
         stats = datos.get("stats", {}) or {}
         total = stats.get("total", datos.get("total_casos", "?"))
         _enviar_a_todos(
@@ -1649,7 +1765,10 @@ def recibir_aviso():
         else:
             encabezado = "✅ <b>Lote terminado</b>"
 
-        _enviar_a_todos(f"{encabezado}\n\n{_texto_estado(clave_lote)}")
+        # Lo detuvo una persona: sin foto, con un botón para quien quiera verla. (Si paró por un error, la foto llega sola.)
+        fuente = info.get("fuente")
+        ver = [_boton_pantalla(fuente)] if datos.get("detenido") and _pc_listo(fuente)[0] else None
+        _enviar_a_todos(f"{encabezado}\n\n{_texto_estado(clave_lote)}", botones=ver)
 
         # Excel de reintentos deshabilitado (no se generan ni se envían por Telegram)
 
@@ -1679,9 +1798,12 @@ def webhook_telegram():
         cq = update["callback_query"]
         data = cq.get("data", "")
         chat_id = cq.get("message", {}).get("chat", {}).get("id")
+        _responder_callback(cq["id"])
+        if chat_id and not _puede_entrar(chat_id):
+            _pedir_entrada(chat_id)
+            return jsonify({"ok": True})
         if chat_id:
             _registrar_usuario(chat_id)
-        _responder_callback(cq["id"])
 
         if data.startswith("renpc:"):
             if chat_id:
@@ -1761,16 +1883,24 @@ def webhook_telegram():
     chat_id = mensaje.get("chat", {}).get("id")
     texto = (mensaje.get("text") or "").strip().lower()
     # Si se le pidió la contraseña, lo que escribió puede ser la contraseña: no se anota en el registro de Railway.
-    print(f"[webhook] mensaje recibido de {chat_id}: {'(contraseña, no se anota)' if _tiene_clave_pendiente(chat_id) or str(chat_id) in ESPERA_PANTALLA else repr(texto[:50])}", flush=True)
+    secreto = bool(TELEGRAM_CLAVE_ORDENES) and texto == TELEGRAM_CLAVE_ORDENES.strip().lower()      # la escribió cuando ya no se le pedía
+    secreto = secreto or not chat_id or not _puede_entrar(chat_id) or _tiene_clave_pendiente(chat_id) or str(chat_id) in ESPERA_PANTALLA
+    print(f"[webhook] mensaje recibido de {chat_id}: {'(no se anota)' if secreto else repr(texto[:50])}", flush=True)
 
     if not chat_id:
         # Update sin chat identificable (raro, pero no debe tronar) --
         # no hay a quién responder.
         return jsonify({"ok": True})
 
-    # CUALQUIER mensaje registra al usuario para avisos automáticos
-    # (antes solo /start lo hacía: quien solo usaba /estado nunca recibía
-    # "lote terminado" push).
+    # Los avisos traen datos de pacientes: quien escribe por primera vez pone la contraseña una sola vez.
+    if not _puede_entrar(chat_id):
+        if _tiene_clave_pendiente(chat_id) and not texto.startswith("/"):
+            _procesar_intento_clave(chat_id, (mensaje.get("text") or "").strip(), mensaje.get("message_id"))
+        else:
+            _pedir_entrada(chat_id)
+        return jsonify({"ok": True})
+
+    # Los de siempre quedan registrados con cualquier mensaje (así reciben los avisos automáticos).
     es_nuevo = _registrar_usuario(chat_id)
 
     if _tiene_nombre_pendiente(chat_id):
@@ -1867,7 +1997,8 @@ def webhook_telegram():
             "Siempre pido confirmación con un botón y luego la contraseña de órdenes.\n\n"
             "También te aviso <b>sin que preguntes nada</b> (a todos los registrados) "
             "cuando un lote <b>inicia</b> o <b>termina</b> (con alerta si hubo muchos errores), "
-            "si se borró el progreso, o si un lote lleva mucho tiempo sin reportar avance."
+            f"o si se borró el progreso. Si un proceso se detiene solo o lleva {UMBRAL_ATASCADO_MINUTOS:g} minutos sin "
+            "terminar ningún caso, te llega la <b>foto de la pantalla</b>, sin pedirla ni escribir clave."
         )
         return jsonify({"ok": True})
 
@@ -2148,6 +2279,20 @@ def _cancelar_clave_pendiente(chat_id):
     ESPERA_CLAVE.pop(str(chat_id), None)
 
 
+def _puede_entrar(chat_id) -> bool:
+    """¿Ya está en el bot? Sin contraseña definida en Railway, entra cualquiera (como antes)."""
+    return not TELEGRAM_CLAVE_ORDENES or _es_admin(chat_id) or str(chat_id) in USUARIOS_REGISTRADOS
+
+
+def _pedir_entrada(chat_id):
+    espera = _segundos_bloqueado(chat_id)
+    if espera:
+        _enviar_mensaje(chat_id, f"🔒 Demasiados intentos fallidos. Intenta de nuevo en {espera // 60 + 1} min.")
+        return
+    ESPERA_CLAVE[str(chat_id)] = {"entrada": True, "ts": time.time()}
+    _enviar_mensaje(chat_id, "👋 Hola. Para entrar, escribe la <b>contraseña</b> del bot.\n\nSolo se pide esta vez, y borro tu mensaje apenas lo lea.")
+
+
 def _pedir_clave(chat_id, comando: str, clave_lote: str):
     espera = _segundos_bloqueado(chat_id)
     if espera:
@@ -2187,9 +2332,16 @@ def _procesar_intento_clave(chat_id, texto_original: str, message_id):
     if hmac.compare_digest(texto_original.encode("utf-8"), TELEGRAM_CLAVE_ORDENES.encode("utf-8")) and TELEGRAM_CLAVE_ORDENES:
         INTENTOS_CLAVE.pop(clave_chat, None)
         _cancelar_clave_pendiente(chat_id)
-        if pend.get("consulta"):
+        if pend.get("entrada"):
+            _registrar_usuario(chat_id)
+            _enviar_mensaje(chat_id, "✅ Listo, ya estás en el bot. Te aviso cuando un proceso empiece, termine o se atasque.\n\nEscribe /ayuda para ver qué puedes pedir.")
+            return
+        if pend.get("consulta") or pend.get("boton"):
             CONSULTA_PERMITIDA[clave_chat] = time.time() + CONSULTA_HORAS * 3600
-            _elegir_destino_consulta(chat_id, *pend["consulta"])
+            if pend.get("boton"):
+                _manejar_callback_consulta(chat_id, pend["boton"])
+            else:
+                _elegir_destino_consulta(chat_id, *pend["consulta"])
             return
         if not LOTES.get(pend["clave_lote"]):
             _enviar_mensaje(chat_id, "Ese lote ya no está en la lista.")
@@ -2204,7 +2356,8 @@ def _procesar_intento_clave(chat_id, texto_original: str, message_id):
         _cancelar_clave_pendiente(chat_id)
         _enviar_mensaje(chat_id, f"🔒 Contraseña incorrecta {MAX_INTENTOS_CLAVE} veces. Cancelado y bloqueado {BLOQUEO_CLAVE_SEG // 60} min.")
     else:
-        _enviar_mensaje(chat_id, f"❌ Contraseña incorrecta ({est['n']}/{MAX_INTENTOS_CLAVE}). Inténtalo de nuevo o escribe /cancelar.")
+        _enviar_mensaje(chat_id, f"❌ Contraseña incorrecta ({est['n']}/{MAX_INTENTOS_CLAVE}). Inténtalo de nuevo"
+                                 + ("." if pend.get("entrada") else " o escribe /cancelar."))
 
 
 def _detectar_orden(texto: str):
@@ -2406,7 +2559,12 @@ def _iniciar_consulta(chat_id, comando: str, dato: str = ""):
             return
     if _consulta_autorizada(chat_id):
         _elegir_destino_consulta(chat_id, comando, dato)
-        return
+    else:
+        _pedir_permiso_consulta(chat_id, consulta=(comando, dato))
+
+
+def _pedir_permiso_consulta(chat_id, **pendiente):
+    """Pide la contraseña y, al escribirla bien, sigue con lo que la persona quería: `consulta` (un comando) o `boton`."""
     if not TELEGRAM_CLAVE_ORDENES:
         _enviar_mensaje(chat_id, "🔒 Esta consulta es solo para los administradores del bot.\n\n"
                                  f"Tu chat_id es <code>{chat_id}</code>: pídele a un administrador que te agregue.")
@@ -2415,7 +2573,8 @@ def _iniciar_consulta(chat_id, comando: str, dato: str = ""):
     if espera:
         _enviar_mensaje(chat_id, f"🔒 Demasiados intentos fallidos. Intenta de nuevo en {espera // 60 + 1} min.")
         return
-    ESPERA_CLAVE[str(chat_id)] = {"consulta": (comando, dato), "ts": time.time()}
+    ESPERA_PANTALLA.pop(str(chat_id), None)
+    ESPERA_CLAVE[str(chat_id)] = {**pendiente, "ts": time.time()}
     _enviar_mensaje(chat_id, "🔑 Escribe la <b>contraseña</b> para ver esta información. "
                              f"Te sirve por {CONSULTA_HORAS:g} horas en este chat, y borro tu mensaje apenas la lea.\n"
                              "Para cancelar, escribe /cancelar.")
@@ -2458,7 +2617,7 @@ def _elegir_destino_consulta(chat_id, comando: str, dato: str):
 def _manejar_callback_consulta(chat_id, data: str):
     """Botones «con:<letra>:<lote o PC>[:<opción>]»."""
     if not _consulta_autorizada(chat_id):
-        _enviar_mensaje(chat_id, "🔒 Se venció el permiso. Escribe el comando otra vez.")
+        _pedir_permiso_consulta(chat_id, boton=data)
         return
     partes = data.split(":")
     comando = CONSULTA_DE.get(partes[1]) if len(partes) >= 3 else None
@@ -2572,6 +2731,8 @@ def _texto_errores(fuente, clave_lote, datos) -> str:
 
 def _entregar_consulta(orden, datos):
     """Llegó la respuesta de un PC: se le manda SOLO a quien la pidió. Devuelve True si salió bien."""
+    if orden.get("dato") == DATO_AUTOMATICA:
+        return _entregar_foto_atasco(orden, datos)
     chat, comando, fuente = orden["pedido_por"], orden["comando"], orden["fuente"]
     ok, mensaje, info = bool(datos.get("ok")), html.escape(str(datos.get("mensaje") or "")[:500]), datos.get("datos") or {}
     pc = f"<b>{html.escape(_nombre_pc(fuente))}</b>"
@@ -2835,12 +2996,14 @@ _cargar_pantalla()
 
 @app.route("/foto-parada", methods=["POST"])
 def recibir_foto_parada():
-    """Un PC manda la foto de su pantalla porque su proceso se detuvo. Solo a los administradores; no se guarda.
-    Si el PC tiene clave, les llega el aviso sin la foto. La de un PC privado sin clave, solo al dueño."""
+    """Un PC manda la foto de su pantalla porque su proceso paró solo, por un error. Llega a todos sin pedir clave; no se
+    guarda. Si lo detuvo una persona no se manda (lo hacen los Extractor anteriores a la v1.6.2): ya salió el aviso con botón."""
     datos = request.get_json(silent=True) or {}
     if not _autorizado(datos):
         return jsonify({"ok": False, "error": "token inválido"}), 403
     fuente = str(datos.get("fuente") or "?")
+    if datos.get("detenido"):
+        return jsonify({"ok": True, "omitida": True})
     try:
         foto = base64.b64decode(datos.get("archivo_b64") or "", validate=True)
     except Exception:
@@ -2851,24 +3014,19 @@ def recibir_foto_parada():
         if time.time() - _ULTIMA_FOTO_PARADA.get(fuente, 0) < MAX_FOTO_PARADA_SEG:
             return jsonify({"ok": True, "omitida": True})
         _ULTIMA_FOTO_PARADA[fuente] = time.time()
-    pie = (f"{'⏸' if datos.get('detenido') else '🛑'} <b>{html.escape(_nombre_pc(fuente))}</b> se detuvo · {_ahora_colombia().strftime('%H:%M:%S')}\n"
+    pie = (f"🛑 <b>{html.escape(_nombre_pc(fuente))}</b> se detuvo solo · {_ahora_colombia().strftime('%H:%M:%S')}\n"
            f"{html.escape(str(datos.get('empresa') or ''))} · {html.escape(str(datos.get('servidor') or ''))}\n"
            f"{html.escape(str(datos.get('motivo') or '')[:300])}")
-    if not _pantalla_lista() or _equipo_con_clave(fuente):         # con clave no se manda la foto: se avisa y se pide si se quiere ver
-        for a in TELEGRAM_ADMIN_IDS:
-            _enviar_mensaje(a, pie, botones=[("📷 Ver la pantalla", f"con:f:{_id_pc(fuente)}")])
-        return jsonify({"ok": True, "sin_foto": True})
-    destinos = {str(TELEGRAM_CHAT_ID or "").strip()} - {""} if _es_pc_privado(fuente) else TELEGRAM_ADMIN_IDS
-    enviadas = [_enviar_foto(a, foto, pie) for a in destinos]
-    return jsonify({"ok": any(enviadas)})
+    return jsonify({"ok": _enviar_foto_a_todos(foto, pie)})
 
 
 # ─────────────────────────────────────────────────────────────
 # Conectar un PC desde el propio programa (sin PowerShell ni claves)
 # ─────────────────────────────────────────────────────────────
-# En el Extractor (v1.6.0): botón Telegram -> nombre del PC -> «Conectar». Aquí llega una solicitud y a los administradores
-# un mensaje con «Permitir» / «No permitir». Al permitir, el bot crea una clave SOLO para ese PC y se la entrega al programa.
-#   - El programa es público (se baja de GitHub): por eso nadie queda conectado sin que un administrador lo permita.
+# En el Extractor se escribe el nombre del PC y queda conectado de una vez: el bot crea una clave SOLO para ese PC y se la
+# entrega al programa. A los administradores les llega el aviso con un botón «Quitar».
+#   - Solo se pregunta («Permitir» / «No permitir») cuando el nombre o el ID ya son de otro equipo, o cuando a ese equipo lo
+#     quitaron antes: así nadie se hace pasar por un PC que ya existe ni vuelve a entrar solo.
 #   - La solicitud la identifica un secreto largo que inventa el programa; sin él no se puede recoger la clave.
 #   - De cada clave solo se guarda su huella (SHA-256). Sirve únicamente con el nombre de ese PC.
 #   - Los PC que usan TELEGRAM_AVISO_TOKEN (variables de Windows) siguen funcionando igual.
@@ -2895,9 +3053,43 @@ def _error_vincular(mensaje, codigo=400):
     return jsonify({"ok": False, "error": mensaje}), codigo
 
 
+def _dar_clave(s, quien):
+    """(con LOCK tomado) Crea la clave de ese PC y deja la solicitud aprobada."""
+    s["clave"] = secrets.token_urlsafe(32)
+    CLAVES_PC[s["nombre"]] = {"huella": _huella(s["clave"]), "desde": time.time(), "equipo": s["equipo"], "permitido_por": quien}
+    _guardar_claves_pc()
+    s["estado"] = "aprobada"
+
+
+def _avisar_conectado(eid, nombre):
+    for admin in TELEGRAM_ADMIN_IDS:
+        _enviar_mensaje(admin, f"🖥 <b>{html.escape(eid)} · {html.escape(nombre)}</b> se conectó.\n\nSi no lo reconoces, quítalo.",
+                        botones=[("❌ Quitar", f"vin:quitar:{eid}")])
+
+
+def _quitar_equipo(eid) -> str:
+    """Saca un PC del bot: su clave deja de servir en el momento. Queda marcado para que no vuelva a entrar solo."""
+    with LOCK:
+        e = EQUIPOS.get(eid)
+        if not e or e.get("quitado"):
+            return ""
+        nombre = e.get("pc", "")
+        for n in [n for n, c in CLAVES_PC.items() if c.get("equipo") == eid or n == nombre]:
+            del CLAVES_PC[n]
+        EQUIPOS[eid] = {"huella": e.get("huella", ""), "pc": "", "desde": e.get("desde"), "visto": 0, "quitado": time.time()}
+        PANTALLA["claves"].pop(eid, None)
+        _quitar_de_equipo(eid)
+        FUENTES_VERSION.pop(nombre, None)
+        NOMBRES_PC.pop(nombre, None)
+        for c in [c for c, i in LOTES.items() if i.get("fuente") == nombre and i.get("evento") != "terminado"]:
+            del LOTES[c]                                          # si no, se daría por atascado
+        _guardar_claves_pc(); _guardar_equipos(); _guardar_pantalla(); _guardar_versiones_disco(); _guardar_nombres_pc_disco(); _guardar_estado_disco()
+    return nombre or eid
+
+
 @app.route("/vincular", methods=["POST"])
 def pedir_vinculo():
-    """La llama el Extractor al pulsar «Conectar». No exige clave: justamente la está pidiendo."""
+    """La llama el Extractor para conectarse. No exige clave: justamente la está pidiendo."""
     datos = request.get_json(silent=True) or {}
     secreto = str(datos.get("solicitud") or "")
     nombre = " ".join(str(datos.get("nombre") or "").split())
@@ -2907,20 +3099,26 @@ def pedir_vinculo():
         return _error_vincular(f"Escribe un nombre de máximo {MAX_LARGO_NOMBRE_PC} letras.")
     if re.search(r"[<>&\x00-\x1f]", nombre):
         return _error_vincular("El nombre no puede llevar los signos < > &.")
-    if not TELEGRAM_ADMIN_IDS:
-        return _error_vincular("El bot todavía no tiene un administrador que pueda aprobar.", 409)
     # Mayúsculas aparte, es el mismo nombre: se usa como ya estaba escrito.
     conocido = next((p for p in _pcs_conocidos() if p.lower() == nombre.lower()), None)
     nombre = conocido or nombre
     eid, huella = _datos_equipo(datos)
     if not eid:
         return _error_vincular("No se pudo leer el nombre de Windows de este equipo.")
-    id_ajeno = _es_otro_equipo(eid, huella)
+    previo = EQUIPOS.get(eid) or {}
+    id_ajeno = bool(previo.get("huella")) and previo["huella"] != huella         # sin huella tampoco: no se puede saber si es el mismo
     if id_ajeno and time.time() - EQUIPOS[eid].get("visto", 0) < 600:
         return _error_vincular(f"Otro equipo ya usa el ID {eid}. Avisa a soporte.", 409)
     es_el_mismo = str(datos.get("fuente") or "").lower() == nombre.lower() and _autorizado(datos)
-    if conocido and not es_el_mismo and time.time() - (FUENTES_VERSION.get(conocido) or {}).get("visto", 0) < PC_CONECTADO_SEG:
+    es_suyo = es_el_mismo or (bool(conocido) and not id_ajeno and eid in (_id_de(conocido), (CLAVES_PC.get(conocido) or {}).get("equipo")))
+    if conocido and not es_suyo and time.time() - (FUENTES_VERSION.get(conocido) or {}).get("visto", 0) < PC_CONECTADO_SEG:
         return _error_vincular("Ya hay otro PC conectado con ese nombre. Escribe uno distinto.", 409)
+    # ¿Hay algo que revisar? El nombre es de otro (o así se muestra otro), el ID es de otro, o a este equipo lo quitaron.
+    ajeno = bool(conocido) and not es_suyo
+    ajeno = ajeno or any(v.lower() == nombre.lower() and k != nombre for k, v in NOMBRES_PC.items())
+    preguntar = id_ajeno or ajeno or bool(previo.get("quitado"))
+    if preguntar and not TELEGRAM_ADMIN_IDS:
+        return _error_vincular("Ese nombre ya está en uso. Escribe uno distinto." if ajeno else "Este equipo no se puede conectar. Avisa a soporte.", 409)
     with LOCK:
         _limpiar_solicitudes()
         for h in [h for h, s in SOLICITUDES.items() if s["estado"] == "esperando" and s["nombre"] == nombre]:
@@ -2931,15 +3129,25 @@ def pedir_vinculo():
              "clave": "", "ts": time.time()}
         SOLICITUDES[_huella(secreto)] = s
         _HORAS_SOLICITUD.append(time.time())
+        if not preguntar:
+            _dar_clave(s, "automático")
     t = _version_tupla(datos.get("version"))
+    if not preguntar:
+        _registrar_version_fuente(nombre, datos.get("version"))    # ya es conocido: no hace falta el aviso de «PC nuevo»
+        _anotar_equipo(eid, huella, nombre)
+        if not es_el_mismo:
+            _en_hilo(_avisar_conectado, eid, nombre)
+        return jsonify({"ok": True, "nombre": nombre, "conectado": True, "vence_seg": VIGENCIA_SOLICITUD_SEG})
     texto = (f"🖥 <b>Un PC quiere conectarse</b>\n\nID: <b>{html.escape(eid)}</b>\nNombre: <b>{html.escape(nombre)}</b>\n"
              + (f"Extractor: v{'.'.join(map(str, t))}\n" if t else "")
              + (f"\n⚠️ El ID {html.escape(eid)} estaba en otro equipo. Permítelo solo si le reinstalaron Windows.\n" if id_ajeno
-                else "\n⚠️ Ya existe un PC con ese nombre. Permítelo solo si es el mismo.\n" if conocido and _id_de(conocido) != eid else "")
+                else "\n⚠️ A este equipo lo quitaste antes.\n" if previo.get("quitado") and not (ajeno and conocido in FUENTES_VERSION)
+                else "\n⚠️ Ya existe un PC con ese nombre. Permítelo solo si es el mismo.\n")
              + f"\nSi no lo esperabas, no lo permitas. Vence en {VIGENCIA_SOLICITUD_SEG // 60} minutos.")
     for admin in TELEGRAM_ADMIN_IDS:
         _enviar_mensaje(admin, texto, botones=[("✅ Permitir", f"vin:si:{s['id']}"), ("❌ No permitir", f"vin:no:{s['id']}")])
-    return jsonify({"ok": True, "nombre": nombre, "vence_seg": VIGENCIA_SOLICITUD_SEG})
+    return jsonify({"ok": True, "nombre": nombre, "conectado": False, "vence_seg": VIGENCIA_SOLICITUD_SEG,
+                    "motivo": "equipo" if id_ajeno else "quitado" if previo.get("quitado") else "nombre"})
 
 
 @app.route("/vincular/estado", methods=["POST"])
@@ -2958,25 +3166,37 @@ def estado_vinculo():
 
 
 def _manejar_callback_vincular(chat_id, data: str):
-    """Botones «vin:si|no:<id>». Solo administradores."""
+    """Botones «vin:si|no:<solicitud>» y «vin:quitar|quitarya:<ID del equipo>». Solo administradores."""
     if not _es_admin(chat_id):
-        _enviar_mensaje(chat_id, "🔒 Solo los administradores del bot pueden permitir un PC.")
+        _enviar_mensaje(chat_id, "🔒 Solo los administradores del bot pueden permitir o quitar un PC.")
         return
     _, decision, sid = (data.split(":", 2) + ["", ""])[:3]
+    if decision == "quitar":
+        e = EQUIPOS.get(sid) or {}
+        if not e or e.get("quitado"):
+            _enviar_mensaje(chat_id, "Ese PC ya no está en el bot.")
+        else:
+            _enviar_mensaje(chat_id, f"¿Quitar <b>{html.escape(sid)} · {html.escape(e.get('pc', ''))}</b>?\n\nDeja de aparecer en el bot. "
+                                     "Si quiere volver, te pregunto primero.", botones=[("❌ Sí, quitar", f"vin:quitarya:{sid}"), ("Cancelar", "vin:nada:")])
+        return
+    if decision == "quitarya":
+        nombre = _quitar_equipo(sid)
+        _enviar_mensaje(chat_id, f"✅ Se quitó <b>{html.escape(sid)} · {html.escape(nombre)}</b>." if nombre else "Ese PC ya no está en el bot.")
+        return
+    if decision == "nada":
+        _enviar_mensaje(chat_id, "De acuerdo, sigue conectado.")
+        return
     with LOCK:
         _limpiar_solicitudes()
         s = next((x for x in SOLICITUDES.values() if x["id"] == sid), None)
         estado = s["estado"] if s else "vencida"
         if estado == "esperando":
             if decision == "si":
-                s["clave"] = secrets.token_urlsafe(32)
-                CLAVES_PC[s["nombre"]] = {"huella": _huella(s["clave"]), "desde": time.time(), "equipo": s["equipo"], "permitido_por": str(chat_id)}
-                _guardar_claves_pc()
-                s["estado"] = "aprobada"
+                _dar_clave(s, str(chat_id))
             else:
                 s["estado"] = "rechazada"
     if estado == "vencida":
-        _enviar_mensaje(chat_id, "Esa solicitud ya venció. Pulsa «Conectar» otra vez en ese PC.")
+        _enviar_mensaje(chat_id, "Esa solicitud ya venció. Inténtalo otra vez en ese PC.")
     elif estado != "esperando":
         _enviar_mensaje(chat_id, "Esa solicitud ya fue respondida.")
     elif decision == "si":
@@ -3154,6 +3374,7 @@ def entregar_comandos():
     if eid and fuente:                                             # desde la v1.6.1: el ID se sabe desde el primer momento
         _anotar_equipo(eid, huella, fuente)
     _registrar_y_avisar_pc(fuente, datos.get("version"))
+    _revisar_lotes_atascados()                                    # antes de entregar: si hace falta una foto, sale en esta misma vuelta
     ahora = time.time()
     entregar = []
     with LOCK:

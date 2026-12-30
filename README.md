@@ -6,16 +6,14 @@ termina (desde Local, `.exe` o Railway), y responde tus preguntas por Telegram.
 
 ## Avisos automáticos a todos los usuarios
 
-Cualquier persona que escriba al bot (**/start**, **/estado**, o cualquier mensaje) queda **registrada**.
+Quien escribe al bot por primera vez pone la **contraseña** (`TELEGRAM_CLAVE_ORDENES`) una sola vez y queda **registrado** (sección 18). Los que ya estaban siguen igual.
 
 A **todos** los registrados les llegan, sin preguntar:
 
 - ▶️ Lote iniciado  
 - ✅ / ⚠️ / ⏸ Lote terminado (o detenido / con error)  
 - 🗑 Progreso borrado  
-- ⏱ Posible lote atascado  
-
-
+- 📷 Foto de la pantalla si un proceso se detiene solo o se atasca (sección 18)  
 
 `/estado` sigue disponible para consultar en cualquier momento.
 
@@ -84,7 +82,7 @@ ningún efecto en el procesamiento.
 ## 4. Varias personas usando el mismo bot
 
 Cualquier persona (desde su propio Telegram, en su propio chat con el bot) le escribe
-`/start` **una sola vez** -- eso la registra. Desde ahí:
+`/start` y la contraseña **una sola vez** -- eso la registra. Desde ahí:
 
 - Si **pregunta** algo ("¿cómo vas?", "/estado"), la respuesta le llega **a ella**, no a
   ninguna otra persona.
@@ -120,9 +118,8 @@ distinto en cada una, para identificarlas).
   gráfico, con el mismo diseño de la pantalla del Extractor (v5): logo grande, título en verde, «EMPRESA · Servidor · N Casos», tarjetas TOTAL/OK/ERROR, barra de progreso con el porcentaje grande, ondas verdes en las esquinas y abajo la franja **«Transcurrido | Tiempo restante»**. Si el Extractor manda su versión (v1.2.1 o más nueva), también se muestra. Cuando el lote ya terminó (o se detuvo) la franja solo muestra el tiempo que duró, y ese tiempo queda fijo aunque pidas la imagen más tarde. El «tiempo restante» sigue siendo la cuenta simple del bot (casos hechos entre tiempo transcurrido); mientras no haya al menos un caso terminado y 5 segundos dice «calculando…». La imagen mide 1100×495.
 - `/renombrar` — cambia **cómo se ve un PC dentro del bot** (por ejemplo «PC oficina» → «PC VICTOR»). Solo para
   administradores. Ver la sección 12.
-- Si un lote lleva más de `UMBRAL_ATASCADO_MINUTOS` (por defecto 20) sin reportar
-  ningún avance nuevo, el bot avisa que posiblemente se atascó — sin spamear, solo una
-  vez por atasco (si se destraba y se vuelve a atascar después, puede avisar de nuevo).
+- Si un lote lleva más de `UMBRAL_ATASCADO_MINUTOS` (por defecto 20) sin terminar
+  ningún caso, llega la foto de la pantalla (sección 18).
 - Cuando un lote termina, el bot indica cuántos casos quedaron sin descargar y cuántos incompletos con maestro (sin adjuntar Excel).
 
 ## Notas de seguridad
@@ -347,8 +344,8 @@ python -m unittest discover -s tests -v
 - **Camino:** usan la misma cola que las órdenes (`/comandos` y `/comandos/resultado`). La respuesta trae `datos`, `nombre_archivo` y `archivo_b64`. El archivo se reenvía a quien lo pidió y **no se guarda**.
 - **Permiso:** `TELEGRAM_ADMIN_IDS`, o la contraseña `TELEGRAM_CLAVE_ORDENES`, que vale `CONSULTA_HORAS` horas por chat (variable opcional, por defecto 12). Si el bot se reinicia, se pide otra vez. Ese permiso **no** sirve para dar órdenes.
 - **`/caso`:** el bot no guarda los casos. Pregunta a cada PC conectado y junta las respuestas.
-- **`POST /foto-parada`:** la llama el Extractor. Va solo a `TELEGRAM_ADMIN_IDS`, máximo una por minuto por PC.
-- **`PC_PRIVADO`** (variable opcional, solo para PC que aún no tienen clave; ver sección 17): nombre o ID del PC cuya pantalla solo ve el dueño (`TELEGRAM_CHAT_ID`). Varios, separados por coma: `PC VICTOR,SNET000`. Aplica a `/pantalla` y a la foto al detenerse; las demás consultas y órdenes no cambian. Si falta `TELEGRAM_CHAT_ID`, no la ve nadie. Conviene poner también el ID: no cambia si al PC le ponen otro nombre.
+- **`POST /foto-parada`:** la llama el Extractor cuando el proceso para solo por un error. Va a todos los registrados, máximo una por minuto por PC (sección 18).
+- **`PC_PRIVADO`** (variable opcional, solo para PC que aún no tienen clave; ver sección 17): nombre o ID del PC cuya pantalla solo ve el dueño (`TELEGRAM_CHAT_ID`). Varios, separados por coma: `PC VICTOR,SNET000`. Aplica solo a `/pantalla`; las fotos automáticas, las demás consultas y las órdenes no cambian. Si falta `TELEGRAM_CHAT_ID`, no la ve nadie. Conviene poner también el ID: no cambia si al PC le ponen otro nombre.
 - **Conectado:** un PC cuenta como conectado si preguntó por órdenes en los últimos 90 segundos.
 - La contraseña escrita en el chat ya no aparece en el registro de Railway.
 - Pruebas: `tests/test_consultas.py`.
@@ -361,10 +358,15 @@ Pruebas: `tests/test_comando_version.py`.
 ## 16. Conectar un PC sin variables y bitácora en la base (v10)
 
 ### Conectar (`/vincular`)
-El Extractor v1.6.0 pide conectarse (`POST /vincular`), a los `TELEGRAM_ADMIN_IDS` les llega un mensaje con «Permitir» / «No permitir» y, al permitir, ese PC recibe **su propia clave** (`POST /vincular/estado`).
+El Extractor pide conectarse (`POST /vincular`) y, si el nombre y el ID son nuevos (o son los suyos), queda aprobado en el momento (`conectado: true`) y recoge **su propia clave** (`POST /vincular/estado`). También sirve para los Extractor v1.6.0 y v1.6.1.
+A los `TELEGRAM_ADMIN_IDS` les llega «se conectó» con el botón «Quitar».
 
-- Se guarda solo la huella SHA-256, en `claves_pc`. La clave sirve únicamente con el nombre de ese PC. Para quitarle el permiso a un PC, borra su entrada de `claves_pc` y reinicia el bot.
-- Vence a los 10 minutos. Tope: 5 solicitudes a la vez y 20 por hora.
+- **Solo se pregunta** («Permitir» / «No permitir») si el nombre es de otro PC (o así se muestra otro con `/renombrar`), si el ID ya lo usa otro equipo (distinta huella o sin huella) o si a ese equipo lo quitaron. `motivo`: `nombre`, `equipo` o `quitado`.
+- **Quitar** borra sus claves, su clave de pantalla, su versión, su nombre y sus lotes en marcha, y deja el equipo marcado (`quitado`) en `equipos`.
+- El `.exe` es público: alguien ajeno podría conectar un PC con un nombre nuevo. No puede leer nada de los demás, pero sí mandar avisos. Por eso el aviso con «Quitar» y el tope por hora.
+
+- Se guarda solo la huella SHA-256, en `claves_pc`. La clave sirve únicamente con el nombre de ese PC. Para sacar un PC, usa el botón «Quitar» de su aviso.
+- Un permiso pendiente vence a los 10 minutos. Tope: 5 pendientes a la vez y 20 conexiones por hora.
 - Los PC con `TELEGRAM_AVISO_TOKEN` siguen funcionando. Con todos conectados desde el programa, esa clave se puede cambiar sin tocar los PC.
 - La sección 3 (variables con `setx`) ya no hace falta en PC nuevos.
 
@@ -404,9 +406,33 @@ El Extractor v1.6.1 crea la clave (`POST /clave-pantalla`) y pregunta si ya hay 
 - **Intentos:** 3 fallos, 15 min (`BLOQUEO_CLAVE_SEG`); 9 fallos, 24 h. Por chat y equipo.
 - **Si al arrancar no se pudo leer la base**, no se muestra ninguna pantalla hasta poder leerla.
 - Al cambiar la clave se quitan los permisos dados y se avisa a los administradores.
-- `/foto-parada` de un PC con clave: aviso sin foto, con botón para pedirla.
+- Las fotos automáticas no piden clave (sección 18); el botón «Ver la pantalla» sí.
 - **Quitarle la clave a un PC:** borra su entrada en `claves_pantalla` y reinicia el bot.
 - Pruebas: `tests/test_clave_pantalla.py`.
 
-**Publicar:** copia estos archivos sobre la carpeta del repositorio y corre `git add -A`, `git commit -m "Bot v10: clave de pantalla por PC"`, `git push`.
+## 18. Fotos automáticas, atascos y entrada con contraseña (v10)
+
+### Atascos
+Un proceso está atascado si pasa `UMBRAL_ATASCADO_MINUTOS` (20) sin **terminar** ningún caso (`ok + err` no cambia), aunque el PC siga mandando su «sigo vivo».
+
+1. Foto a todos, sin clave: el bot crea una orden `pantalla` con `dato: automatica` y la reparte al llegar. Si el PC no puede (apagado, bloqueado, versión anterior a la v1.6.0) o no la manda en 2 minutos, sale el aviso sin foto y con el motivo.
+2. A los `SEGUNDO_AVISO_MINUTOS` (30) igual: un aviso más, sin foto, con botón. No insiste.
+3. Al terminar otro caso: «siguió trabajando». Si se vuelve a atascar, empieza por la foto.
+
+Se revisa en `/aviso` y en `/comandos` (`_revisar_lotes_atascados`), no hay reloj propio. El estado va en cada lote: `_avance` y `_atasco`. Un lote sin noticias por más de 24 h, o uno viejo de un PC que ya empezó otro, no se vigila.
+
+### A quién le llegan
+A todos los registrados y a los administradores (`_destinos_fotos`). Si `TELEGRAM_CLAVE_ORDENES` no está definida, cualquiera podría registrarse: en ese caso, solo a los administradores.
+
+### Entrar al bot
+Con `TELEGRAM_CLAVE_ORDENES` definida, un chat nuevo no recibe ni consulta nada hasta escribir la contraseña una vez (3 fallos, 15 min de espera). Lo que escribe no sale en el registro de Railway.
+
+| Variable (opcional) | Valor |
+|---|---|
+| `UMBRAL_ATASCADO_MINUTOS` | Minutos sin terminar un caso para avisar. Por defecto 20 |
+| `SEGUNDO_AVISO_MINUTOS` | Minutos hasta el segundo aviso. Por defecto 30 |
+
+Pruebas: `tests/test_atasco_y_entrada.py`.
+
+**Publicar:** copia estos archivos sobre la carpeta del repositorio y corre `git add -A`, `git commit -m "Bot v10: conexion directa y foto automatica"`, `git push`.
 Si es la primera vez que publicas una versión con comandos nuevos, abre una vez `/configurar-webhook` en la dirección del bot, para que los comandos nuevos salgan en el menú de Telegram.

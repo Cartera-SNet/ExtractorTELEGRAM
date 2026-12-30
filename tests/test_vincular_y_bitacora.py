@@ -19,7 +19,7 @@ class Base(unittest.TestCase):
         self.p = [mock.patch.object(bot, n, tmp / n) for n in ("ARCHIVO_CLAVES_PC", "ARCHIVO_EQUIPOS", "ARCHIVO_VERSIONES", "ARCHIVO_ORDENES", "ARCHIVO_USUARIOS", "ARCHIVO_ESTADO")]
         self.p += [mock.patch.object(bot, "TELEGRAM_AVISO_TOKEN", "clave"), mock.patch.object(bot, "TELEGRAM_ADMIN_IDS", {"111"}),
                    mock.patch.object(bot, "TELEGRAM_WEBHOOK_SECRET", ""), mock.patch.object(bot, "_responder_callback"), mock.patch.object(bot, "_avisar_pc_nuevo"),
-                   mock.patch.object(bot, "_enviar_a_todos"), mock.patch.object(bot, "_enviar_mensaje", lambda c, t, botones=None: self.enviados.append((str(c), t, botones)))]
+                   mock.patch.object(bot, "_enviar_a_todos"), mock.patch.object(bot, "_en_hilo", lambda f, *a: f(*a)), mock.patch.object(bot, "ARCHIVO_PANTALLA", tmp / "p.json"), mock.patch.object(bot, "ARCHIVO_NOMBRES_PC", tmp / "n.json"), mock.patch.object(bot, "_enviar_mensaje", lambda c, t, botones=None: self.enviados.append((str(c), t, botones)))]
         for p in self.p: p.start()
         for d in (bot.EQUIPOS, bot._AVISO_ID_REPETIDO, bot.CLAVES_PC, bot.SOLICITUDES, bot._HORAS_SOLICITUD, bot.FUENTES_VERSION, bot.LOTES, bot.ORDENES, bot.NOMBRES_PC): d.clear()
         bot.HISTORIAL_TERMINADOS.clear(); self.c = bot.app.test_client()
@@ -37,42 +37,59 @@ class Base(unittest.TestCase):
 
 
 class TestVincular(Base):
-    def test_un_toque_y_queda_conectado_con_clave_propia(self):
-        self.assertTrue(self.pedir().get_json()["ok"])
-        self.assertEqual(self.enviados[0][0], "111"); self.assertIn("PC-KAREN", self.enviados[0][1]); self.assertIn("SNET111", self.enviados[0][1])
-        self.assertEqual(self.estado()["estado"], "esperando")
-        self.tocar(111, 0)
+    def ocupar(self, nombre="PC-KAREN", eid="SNET222", h=H2, hace=9999):
+        bot.FUENTES_VERSION[nombre] = {"version": "1.6.0", "visto": time.time() - hace}; bot._anotar_equipo(eid, h, nombre); bot.EQUIPOS[eid]["visto"] -= hace
+
+    def test_se_conecta_solo_con_clave_propia_y_avisa_con_quitar(self):
+        r = self.pedir().get_json(); self.assertTrue(r["ok"]); self.assertTrue(r["conectado"])
+        (quien, texto, botones), = self.enviados; self.assertEqual(quien, "111"); self.assertIn("SNET111 · PC-KAREN", texto); self.assertIn("se conectó", texto); self.assertEqual(len(botones), 1)
         r = self.estado(); self.assertEqual(r["estado"], "aprobada"); clave = r["clave"]
         self.assertEqual(self.comandos("PC-KAREN", clave).status_code, 200)
         self.assertEqual(self.comandos("PC-DANIELA", clave).status_code, 403)          # esa clave no sirve para otro PC
         self.assertEqual(self.comandos("PC-DANIELA", "clave").status_code, 200)        # los de antes siguen igual
         self.assertNotIn(clave, str(bot.CLAVES_PC)); self.assertEqual(self.estado(S2)["estado"], "vencida")
 
+    def test_quitar_pide_confirmar_corta_de_una_y_para_volver_hay_que_permitir(self):
+        self.pedir(); clave = self.estado()["clave"]; bot.LOTES["L"] = {"fuente": "PC-KAREN", "evento": "progreso", "_timestamp": time.time()}
+        self.tocar(999, 0); self.assertIn("Solo los administradores", self.enviados[-1][1])
+        self.tocar(111, 0); self.assertIn("¿Quitar", self.enviados[-1][1]); self.assertEqual(self.comandos("PC-KAREN", clave).status_code, 200)
+        self.tocar(111, 1); self.assertIn("sigue conectado", self.enviados[-1][1])
+        self.tocar(111, 0); self.assertIn("Se quitó", self.enviados[-1][1]); self.assertEqual(self.comandos("PC-KAREN", clave).status_code, 403)
+        self.assertEqual((bot.CLAVES_PC, bot.LOTES, bot._pcs_conocidos()), ({}, {}, []))
+        bot.HISTORIAL_TERMINADOS.append({"fuente": "PC-KAREN"}); self.assertEqual(self.pedir().get_json()["motivo"], "quitado"); self.assertIn("lo quitaste antes", self.enviados[-1][1]); bot.SOLICITUDES.clear()
+        self.assertFalse(self.pedir("PC-OTRA").get_json()["conectado"]); self.assertIn("lo quitaste antes", self.enviados[-1][1]); self.assertEqual(self.estado()["estado"], "esperando")
+        self.tocar(111, 0); self.assertEqual(self.estado()["estado"], "aprobada"); self.assertNotIn("quitado", bot.EQUIPOS["SNET111"])
+
+    def test_el_mismo_equipo_cambia_de_nombre_y_vuelve_sin_permiso(self):
+        for n in ("PC-KAREN", "PC-KAREN 2", "pc-karen"): self.assertTrue(self.pedir(n).get_json()["conectado"], n)
+
     def test_solo_un_administrador_permite(self):
-        self.pedir(); self.tocar(999, 0)
+        self.ocupar(); self.assertFalse(self.pedir().get_json()["conectado"]); self.tocar(999, 0)
         self.assertEqual(self.estado()["estado"], "esperando"); self.assertEqual(bot.CLAVES_PC, {})
 
     def test_no_permitir_y_responder_dos_veces(self):
-        self.pedir(); self.tocar(111, 1); self.assertEqual(self.estado()["estado"], "rechazada")
+        self.ocupar(); self.pedir(); self.tocar(111, 1); self.assertEqual(self.estado()["estado"], "rechazada")
         self.tocar(111, 0); self.assertIn("ya fue respondida", self.enviados[-1][1]); self.assertEqual(bot.CLAVES_PC, {})
 
     def test_vence(self):
-        self.pedir(); b = self.boton
+        self.ocupar(); self.pedir()
         for s in bot.SOLICITUDES.values(): s["ts"] -= bot.VIGENCIA_SOLICITUD_SEG + 1
         self.assertEqual(self.estado()["estado"], "vencida"); self.tocar(111, 0); self.assertIn("venció", self.enviados[-1][1]); self.assertEqual(bot.CLAVES_PC, {})
 
-    def test_nombre_de_otro_pc(self):
-        bot.FUENTES_VERSION["PC-KAREN"] = {"version": "1.6.0", "visto": time.time()}
-        r = self.pedir("pc-karen"); self.assertEqual(r.status_code, 409); self.assertIn("otro PC conectado", r.get_json()["error"])
-        self.assertTrue(self.pedir("PC-KAREN", token="clave", fuente="PC-KAREN").get_json()["ok"])     # es el mismo PC
-        bot.FUENTES_VERSION["PC-KAREN"]["visto"] -= 9999                               # apagado (o reinstalado): se advierte y decide el administrador
-        self.pedir("pc-karen"); self.assertIn("Ya existe un PC con ese nombre", self.enviados[-1][1]); self.assertIn("PC-KAREN", self.enviados[-1][1])
+    def test_nadie_se_hace_pasar_por_otro_pc(self):
+        self.ocupar("PC VICTOR", hace=0)
+        r = self.pedir("pc victor"); self.assertEqual(r.status_code, 409); self.assertIn("otro PC conectado", r.get_json()["error"])
+        bot.FUENTES_VERSION["PC VICTOR"]["visto"] -= 9999                              # apagado: lo decide el administrador
+        r = self.pedir("pc victor").get_json(); self.assertEqual((r["conectado"], r["motivo"]), (False, "nombre")); self.assertIn("Ya existe un PC con ese nombre", self.enviados[-1][1])
+        bot.NOMBRES_PC["PC VICTOR"] = "JEFE"; self.assertFalse(self.pedir("Jefe").get_json()["conectado"])         # tampoco el nombre con que se muestra
+        self.assertEqual(self.pedir("PC-X", equipo="SNET222", huella="").status_code, 409); self.assertEqual(bot.CLAVES_PC, {})      # ni su ID sin la huella
+        self.assertTrue(self.pedir("PC VICTOR", token="clave", fuente="PC VICTOR").get_json()["conectado"])        # es el mismo PC
 
     def test_id_de_otro_equipo(self):
         bot._anotar_equipo("SNET111", H2, "PC-OTRO")
         r = self.pedir(); self.assertEqual(r.status_code, 409); self.assertIn("ya usa el ID SNET111", r.get_json()["error"])
         bot.EQUIPOS["SNET111"]["visto"] -= 9999                                       # apagado: puede ser el mismo con Windows reinstalado; decide el administrador
-        self.pedir(); self.assertIn("reinstalaron Windows", self.enviados[-1][1]); self.assertEqual(bot.EQUIPOS["SNET111"]["huella"], H2)
+        self.assertEqual(self.pedir().get_json()["motivo"], "equipo"); self.assertIn("reinstalaron Windows", self.enviados[-1][1]); self.assertEqual(bot.EQUIPOS["SNET111"]["huella"], H2)
         self.tocar(111, 0); self.assertEqual((bot.EQUIPOS["SNET111"]["huella"], bot.EQUIPOS["SNET111"]["pc"]), (H1, "PC-KAREN")); self.assertEqual(self.pedir(equipo="").status_code, 400)
 
     def test_el_id_se_ve_en_version_y_sirve_para_buscar(self):
@@ -84,12 +101,13 @@ class TestVincular(Base):
     def test_datos_malos_y_tope(self):
         for k in ({"s": "x"}, {"nombre": ""}, {"nombre": "x" * 31}, {"nombre": "<b>"}): self.assertEqual(self.pedir(**k).status_code, 400, k)
         self.assertEqual(self.enviados, [])
-        codigos = [self.pedir(f"PC-{i}", f"{i:064x}").status_code for i in range(7)]
-        self.assertEqual(codigos, [200] * 5 + [429] * 2)
-        with mock.patch.object(bot, "TELEGRAM_ADMIN_IDS", set()): self.assertEqual(self.pedir().status_code, 409)
+        with mock.patch.object(bot, "MAX_SOLICITUDES_HORA", 3):
+            self.assertEqual([self.pedir(f"PC-{i}", f"{i:064x}", equipo=f"S{i}").status_code for i in range(5)], [200] * 3 + [429] * 2)
+        with mock.patch.object(bot, "TELEGRAM_ADMIN_IDS", set()):                      # sin administradores solo entra quien no choca con nadie
+            self.assertEqual(self.pedir("PC-NUEVO", equipo="S9").status_code, 200); self.assertEqual(self.pedir("PC-0", equipo="S8").status_code, 409)
 
     def test_un_pc_no_puede_responder_la_orden_de_otro(self):
-        self.pedir(); self.tocar(111, 0); clave = self.estado()["clave"]
+        self.pedir(); clave = self.estado()["clave"]
         o = bot._crear_consulta("111", "pantalla", "PC-DANIELA")
         r = self.c.post("/comandos/resultado", json={"token": clave, "fuente": "PC-KAREN", "id": o["id"], "ok": True}); self.assertEqual(r.status_code, 403)
 

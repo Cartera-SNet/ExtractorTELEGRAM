@@ -225,14 +225,14 @@ class TestDondeSeVe(Base):
         self.assertTrue(bot._generar_imagen_estado("L1")[:4] == b"\x89PNG")
 
     def test_aviso_de_lote_iniciado(self):
-        with mock.patch.object(bot, "_enviar_a_todos", lambda t: self.enviados.append(("todos", t, None))):
+        with mock.patch.object(bot, "_enviar_a_todos", lambda t, botones=None: self.enviados.append(("todos", t, None))):
             self.c.post("/aviso", json={"token": "clave", "evento": "iniciado", "clave_lote": "L7", "fuente": "PC oficina",
                                         "empresa": "CM", "servidor": "Baru", "total_casos": 10, "stats": {"total": 10, "ok": 0, "err": 0}})
         texto = next(t for c, t, _ in self.enviados if c == "todos")
         self.assertIn("PC VICTOR", texto); self.assertNotIn("PC oficina", texto)
 
     def test_aviso_de_token(self):
-        with mock.patch.object(bot, "_enviar_a_todos", lambda t: self.enviados.append(("todos", t, None))):
+        with mock.patch.object(bot, "_enviar_a_todos", lambda t, botones=None: self.enviados.append(("todos", t, None))):
             self.c.post("/aviso", json={"token": "clave", "evento": "token_pausa", "clave_lote": "L1", "fuente": "PC oficina",
                                         "mensaje": "Sesión vencida"})
         texto = next(t for c, t, _ in self.enviados if c == "todos")
@@ -241,13 +241,13 @@ class TestDondeSeVe(Base):
     def test_aviso_de_pc_nuevo(self):
         bot.NOMBRES_PC["PC-NUEVO"] = "Caja 2"
         bot.FUENTES_VERSION["PC-NUEVO"] = {"version": "1.2.8", "visto": time.time()}
-        with mock.patch.object(bot, "_enviar_a_todos", lambda t: self.enviados.append(("todos", t, None))):
+        with mock.patch.object(bot, "_enviar_a_todos", lambda t, botones=None: self.enviados.append(("todos", t, None))):
             bot._avisar_pc_nuevo("PC-NUEVO")
         self.assertIn("Caja 2", self.enviados[-1][1])
 
     def test_aviso_de_lote_atascado(self):
         bot.LOTES["L1"]["_timestamp"] = time.time() - 60 * 60
-        with mock.patch.object(bot, "_enviar_a_todos", lambda t: self.enviados.append(("todos", t, None))):
+        with mock.patch.object(bot, "_enviar_a_todos", lambda t, botones=None: self.enviados.append(("todos", t, None))), mock.patch.object(bot, "_en_hilo", lambda f, *a: f(*a)):
             bot._revisar_lotes_atascados()
         texto = next(t for c, t, _ in self.enviados if c == "todos")
         self.assertIn("PC VICTOR", texto); self.assertNotIn("PC oficina", texto)

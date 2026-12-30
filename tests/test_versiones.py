@@ -20,7 +20,7 @@ class Base(unittest.TestCase):
         bot.LOTES.clear(); bot.FUENTES_VERSION.clear()
         bot._ULTIMA_PUBLICADA["version"] = ""
         self.enviados = []
-        self.p = mock.patch.object(bot, "_enviar_a_todos", lambda texto: self.enviados.append(texto))
+        self.p = mock.patch.object(bot, "_enviar_a_todos", lambda texto, botones=None: self.enviados.append(texto))
         self.p.start()
 
     def tearDown(self):
