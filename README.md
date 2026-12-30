@@ -116,6 +116,8 @@ distinto en cada una, para identificarlas).
   progreso, OK/Error y tiempo estimado, generada con los mismos datos de `/estado` —
   **no** es una captura de pantalla del Extractor (eso no es posible desde aquí), es un
   gráfico, con el mismo diseño de la pantalla del Extractor (v5): logo grande, título en verde, «EMPRESA · Servidor · N Casos», tarjetas TOTAL/OK/ERROR, barra de progreso con el porcentaje grande, ondas verdes en las esquinas y abajo la franja **«Transcurrido | Tiempo restante»**. Si el Extractor manda su versión (v1.2.1 o más nueva), también se muestra. Cuando el lote ya terminó (o se detuvo) la franja solo muestra el tiempo que duró, y ese tiempo queda fijo aunque pidas la imagen más tarde. El «tiempo restante» sigue siendo la cuenta simple del bot (casos hechos entre tiempo transcurrido); mientras no haya al menos un caso terminado y 5 segundos dice «calculando…». La imagen mide 1100×495.
+- `/renombrar` — cambia **cómo se ve un PC dentro del bot** (por ejemplo «PC oficina» → «PC VICTOR»). Solo para
+  administradores. Ver la sección 12.
 - Si un lote lleva más de `UMBRAL_ATASCADO_MINUTOS` (por defecto 20) sin reportar
   ningún avance nuevo, el bot avisa que posiblemente se atascó — sin spamear, solo una
   vez por atasco (si se destraba y se vuelve a atascar después, puede avisar de nuevo).
@@ -181,18 +183,11 @@ desde afuera. Además:
 El aviso de «Lote terminado» ahora indica el **modo de búsqueda** («solo empresa logueada» o «con maestro»), cuántos
 casos quedaron **sin descargar** y cuántos **incompletos con maestro en otra empresa**.
 
-## 8. Versión del Extractor y aviso de «salió una versión nueva»
-Desde el Extractor **v1.2.1**, cada PC manda su versión en los avisos y en la consulta de órdenes. El bot:
+## 8. Versión del Extractor
+Desde el Extractor **v1.2.1**, cada PC manda su versión en los avisos y en la consulta de órdenes. El bot la anota en `versiones_extractor.json`
+(o en Neon) y muestra **«Extractor: vX.Y.Z»** en `/estado` y en el aviso de «Terminado».
 
-- Muestra **«Extractor: vX.Y.Z»** en `/estado` y en el aviso de «Terminado» (con ⚠️ si ya hay una más nueva).
-- Cada `REVISION_VERSION_CADA_MIN` minutos (60) mira el **último release** del repositorio del Extractor en GitHub.
-  La consulta se hace cuando llega un aviso o una consulta de un PC, así que no mantiene el servicio despierto por sí sola.
-- Si sale una versión nueva, manda **un aviso** a todos los registrados con la lista de PC que siguen en una versión anterior,
-  y un **recordatorio cada 24 h** mientras algún PC siga atrás. Máximo **3 mensajes** por versión (`MAX_AVISOS_VERSION`).
-  Si todos ya actualizaron, no hay recordatorio.
-- La primera vez que el bot ve una versión **solo la anota** (no avisa de algo que ya existía cuando lo instalaste).
-- Un PC que no reporta hace más de 14 días no cuenta como «desactualizado». Un Extractor viejo que no manda versión sigue funcionando igual.
-- Se guarda en `versiones_extractor.json` (junto a los demás archivos de estado).
+**Qué PC faltan por actualizar se ve solo con `/version`** (sección 15). Desde la v10 el bot **no** manda avisos ni recordatorios de versión nueva.
 
 ### Aviso de «Nuevo PC conectado»
 La primera vez que un PC se reporta (con un aviso o con su consulta de órdenes) el bot manda a todos los registrados: **«🖥 Nuevo PC conectado — Nombre: … · Extractor: vX.Y.Z»** (si el PC tiene un Extractor anterior a la 1.2.1 lo dice). El nombre es el que el PC tiene en `FUENTE_EXTRACTOR`.
@@ -204,12 +199,8 @@ La primera vez que un PC se reporta (con un aviso o con su consulta de órdenes)
 | Variable (opcional) | Valor |
 |---|---|
 | `REPO_EXTRACTOR` | Repositorio de GitHub con los releases del Extractor. Por defecto `Cartera-SNet/ExtractorDDigitales` (debe ser público). |
-| `REVISION_VERSION_CADA_MIN` | Cada cuántos minutos mirar GitHub. Por defecto 60. |
-| `RECORDATORIO_VERSION_HORAS` | Horas entre recordatorios. Por defecto 24. |
-| `MAX_AVISOS_VERSION` | Tope de mensajes por versión (aviso + recordatorios). Por defecto 3. |
 
 **Al actualizar el bot:** sube la carpeta a Railway; no hace falta tocar variables ni volver a abrir `/configurar-webhook`.
-Los avisos de versión empiezan cuando publiques el release **v1.2.1** del Extractor y los PC (ya con v1.2.1) empiecen a reportar.
 
 ## 9. Que el bot no olvide nada al subir un zip (Volume de Railway)
 _(Si usas la base Neon de la sección 11, **no necesitas el Volume**.)_
@@ -245,12 +236,12 @@ Si en los registros del bot sale un error de permisos al guardar, agrega la vari
 
 **Para que de verdad se duerma:** no pongas ningún monitor que visite la dirección del bot cada pocos minutos (tipo UptimeRobot): eso lo mantiene despierto.
 **Para volver a dejarlo siempre despierto:** pon `"sleepApplication": false` en `railway.json` y sube de nuevo.
-El bot no tiene ningún hilo ni temporizador propio que lo mantenga despierto: las revisiones (lote atascado, versión nueva) se hacen cuando llega un aviso o una consulta.
+El bot no tiene ningún hilo ni temporizador propio que lo mantenga despierto: las revisiones (como la de lote atascado) se hacen cuando llega un aviso o una consulta.
 
 ## 11. Base de datos Neon: que el bot no olvide nada (reemplaza al Volume)
 Puedes usar **la misma base Neon** que ya usa el bot del Armador. El bot del Extractor guarda lo suyo en un **esquema propio llamado `extractor`** (una tabla `extractor.estado`), así que **no se mezcla ni toca nada del Armador** (que vive en el esquema normal de la base).
 
-**Qué se guarda:** lotes y avances, PC y sus versiones, historial, órdenes y personas registradas (chat_id). **Nunca** los tokens ni las claves. Es el mismo contenido que antes iba a archivos.
+**Qué se guarda:** lotes y avances, PC y sus versiones, historial, órdenes, personas registradas (chat_id) y los nombres que se le pusieron a los PC con `/renombrar`. **Nunca** los tokens ni las claves. Es el mismo contenido que antes iba a archivos.
 
 **Cómo activarlo (una sola vez):**
 1. En Railway abre el servicio del bot del Armador → **Variables** → copia el valor de `DATABASE_URL` (trae la contraseña de la base: no lo pegues en chats ni lo guardes en el código).
@@ -270,7 +261,136 @@ Puedes usar **la misma base Neon** que ya usa el bot del Armador. El bot del Ext
 **Para volver al sistema anterior:** borra la variable `DATABASE_URL` y sube de nuevo. Lo guardado en la base queda ahí.
 **Para quien modifique el código:** la capa está en `app.py` (funciones `_db_*`, `_escribir_json`, `_leer_guardado`). Para probarla contra una base real de pruebas (no la de producción): `TEST_DATABASE_URL=postgresql://... python -m unittest discover -s tests -v`.
 
+## 12. Cambiar cómo se ve el nombre de un PC (`/renombrar`)
+
+**Para qué sirve:** cada PC aparece en el bot con el nombre que él mismo manda (el que se puso en PowerShell, por ejemplo «PC oficina»). Con `/renombrar` un **administrador** le pone otro nombre (por ejemplo «PC VICTOR») y el bot lo muestra así en todos lados: `/estado`, `/quien`, `/imagen`, el aviso de lote iniciado, de lote atascado, de sesión/token, de «Nuevo PC conectado» y las órdenes de detener / reanudar / reiniciar.
+
+**Cómo se hace (paso a paso):**
+1. Escribe `/renombrar` al bot.
+2. Toca el botón del PC que quieres cambiar. (Si ya tiene un nombre nuevo, el botón lo muestra así: «PC VICTOR (PC oficina)».)
+3. Escribe el nombre nuevo, máximo 30 letras, y envíalo. Listo: el bot confirma el cambio.
+
+| Quieres | Haz esto |
+|---|---|
+| Volver al nombre original de un PC | `/renombrar` → toca el PC → escribe `/original` (o escribe su nombre original) |
+| Arrepentirte en medio del cambio | Escribe `/cancelar` |
+| Que lo pueda cambiar cualquier persona | No se puede: solo lo hacen los administradores (`TELEGRAM_ADMIN_IDS`, o el dueño `TELEGRAM_CHAT_ID`) |
+
+**Qué NO cambia (importante):**
+- Es solo un nombre para mostrar. El nombre **real** del PC sigue siendo el de su variable `FUENTE_EXTRACTOR`. Por eso las órdenes siguen llegando al mismo PC, y el historial y la versión de ese PC siguen guardados con el nombre real.
+- En la base de datos (DBeaver) los lotes, el historial y las versiones **siguen mostrando el nombre real**. El nombre nuevo queda guardado aparte, en la clave `nombres_pc`.
+- Si quieres que **todo** diga «PC VICTOR», incluida la base, hay que cambiar el nombre en el propio PC (variable `FUENTE_EXTRACTOR`) y no usar `/renombrar`.
+
+**Reglas del nombre:** entre 1 y 30 letras; no puede repetir el de otro PC (ni el real ni el nuevo, sin importar mayúsculas); no puede llevar los signos `<`, `>` ni `&`. Si algo no sirve, el bot lo explica y deja escribirlo de nuevo sin empezar otra vez. Si pasan 5 minutos sin escribir el nombre, el cambio se descarta.
+
+**Problemas frecuentes**
+
+| Pasa esto | Qué hacer |
+|---|---|
+| El bot dice que solo los administradores pueden | Pídele el cambio a un administrador; no hay otra forma |
+| Un PC nuevo no sale en la lista | Sale después de que su Extractor mande el primer aviso al bot |
+| Cambié el nombre pero en DBeaver sigue el viejo | Es lo normal: DBeaver muestra el nombre real. Usa la consulta de abajo para ver los dos |
+
+**Ver los dos nombres en DBeaver (solo lectura):**
+```sql
+WITH f AS (
+  SELECT h->>'fuente' AS pc, h->>'usuario' AS usuario, (h->>'fecha') || ' ' || (h->>'hora') AS visto
+  FROM extractor.estado e, jsonb_array_elements(e.valor) AS h
+  WHERE e.clave = 'historial_terminados'
+  UNION ALL
+  SELECT l.value->>'fuente', l.value->>'usuario', l.value->>'_ultima_actualizacion'
+  FROM extractor.estado e, jsonb_each(e.valor) AS l
+  WHERE e.clave = 'estado_lotes'
+  UNION ALL
+  SELECT x.key, NULL, NULL
+  FROM extractor.estado e, jsonb_each(e.valor->'fuentes') AS x
+  WHERE e.clave = 'versiones_extractor'
+),
+alias AS (
+  SELECT n.key AS pc, n.value #>> '{}' AS nombre
+  FROM extractor.estado e, jsonb_each(e.valor) AS n
+  WHERE e.clave = 'nombres_pc'
+)
+SELECT f.pc AS pc_real,
+       COALESCE(a.nombre, f.pc) AS nombre_que_ve_el_bot,
+       string_agg(DISTINCT f.usuario, ', ') AS usuarios,
+       min(f.visto) AS primera_vez,
+       max(f.visto) AS ultima_vez
+FROM f
+LEFT JOIN alias a ON a.pc = f.pc
+WHERE f.pc IS NOT NULL
+GROUP BY f.pc, a.nombre
+ORDER BY COALESCE(a.nombre, f.pc);
+```
+
+**Para quien modifique el código:** todo está en `app.py`, sección «Nombres para mostrar de los PC»: `NOMBRES_PC`, `_nombre_pc()` (úsala siempre que un mensaje muestre un PC), `_iniciar_renombrar`, `_elegir_pc_para_renombrar`, `_procesar_nombre_nuevo`. Nunca uses el nombre para mostrar para enrutar órdenes ni para buscar en el historial: eso va con el nombre real (`info["fuente"]`). Pruebas: `tests/test_nombres_pc.py`.
+
 ## Pruebas
 ```
 python -m unittest discover -s tests -v
 ```
+
+## 13. Qué cambia en la v8
+- **Un lote reanudado ya no queda marcado como «detenido» en la base.** Cuando el lote vuelve a correr, el bot borra lo que quedó de la parada anterior (`detenido`, `error_general`, `sin_descargar`, `incompletos_maestro`). En Telegram se veía bien; el dato equivocado estaba en Neon.
+- **La clave del bot ya no se guarda.** El Extractor manda `TELEGRAM_AVISO_TOKEN` en cada aviso para identificarse. El bot la revisa y la descarta. Antes quedaba dentro de `estado_lotes`.
+- **Limpieza sola:** al arrancar, la v8 quita de la base las claves y marcas viejas que ya estaban guardadas. No hay que correr ningún SQL.
+- No cambian los comandos ni los mensajes. Sirve con cualquier versión del Extractor.
+- Incluye la v7 (`/renombrar`).
+
+**Recomendado después:** cambia `TELEGRAM_AVISO_TOKEN` por una clave nueva y larga, en Railway y en cada PC con el Extractor. Hazlo cuando no haya lotes corriendo: un PC con la clave vieja deja de avisar.
+
+## 14. Consultas a un PC (v9)
+`/errores`, `/caso`, `/pendientes`, `/excel`, `/log`, `/pantalla` y la foto al detenerse. Necesitan el Extractor **v1.6.0** o más nuevo en cada PC.
+
+- **Camino:** usan la misma cola que las órdenes (`/comandos` y `/comandos/resultado`). La respuesta trae `datos`, `nombre_archivo` y `archivo_b64`. El archivo se reenvía a quien lo pidió y **no se guarda**.
+- **Permiso:** `TELEGRAM_ADMIN_IDS`, o la contraseña `TELEGRAM_CLAVE_ORDENES`, que vale `CONSULTA_HORAS` horas por chat (variable opcional, por defecto 12). Si el bot se reinicia, se pide otra vez. Ese permiso **no** sirve para dar órdenes.
+- **`/caso`:** el bot no guarda los casos. Pregunta a cada PC conectado y junta las respuestas.
+- **`POST /foto-parada`:** la llama el Extractor. Va solo a `TELEGRAM_ADMIN_IDS`, máximo una por minuto por PC.
+- **Conectado:** un PC cuenta como conectado si preguntó por órdenes en los últimos 90 segundos.
+- La contraseña escrita en el chat ya no aparece en el registro de Railway.
+- Pruebas: `tests/test_consultas.py`.
+
+## 15. `/version` (v10)
+Muestra la última versión publicada en GitHub y la de cada PC, por grupos: faltan por actualizar, sin comparar, al día y sin reportar hace más de `DIAS_PC_ACTIVO` días.
+Lo puede pedir cualquiera, como `/estado`. **Solo sale al escribir `/version`**: no hay avisos ni recordatorios automáticos, y `REVISION_VERSION_CADA_MIN`, `RECORDATORIO_VERSION_HORAS` y `MAX_AVISOS_VERSION` ya no se usan (si están en Railway, se pueden borrar). Si GitHub no responde, usa la última versión que vio y lo dice.
+Pruebas: `tests/test_comando_version.py`.
+
+## 16. Conectar un PC sin variables y bitácora en la base (v10)
+
+### Conectar (`/vincular`)
+El Extractor v1.6.0 pide conectarse (`POST /vincular`), a los `TELEGRAM_ADMIN_IDS` les llega un mensaje con «Permitir» / «No permitir» y, al permitir, ese PC recibe **su propia clave** (`POST /vincular/estado`).
+
+- Se guarda solo la huella SHA-256, en `claves_pc`. La clave sirve únicamente con el nombre de ese PC. Para quitarle el permiso a un PC, borra su entrada de `claves_pc` y reinicia el bot.
+- Vence a los 10 minutos. Tope: 5 solicitudes a la vez y 20 por hora.
+- Los PC con `TELEGRAM_AVISO_TOKEN` siguen funcionando. Con todos conectados desde el programa, esa clave se puede cambiar sin tocar los PC.
+- La sección 3 (variables con `setx`) ya no hace falta en PC nuevos.
+
+### ID del equipo
+Es el nombre de Windows (`SNET035`), lo manda el Extractor solo y es la llave de `extractor.pcs`: una fila por equipo aunque cambie de nombre. `equipos` guarda, por ID, la huella del equipo y su nombre actual.
+
+- Otro equipo con el mismo ID y distinta huella recibe 409: no se guarda nada suyo, su PC lo conserva y a los administradores les llega un aviso (uno al día).
+- Si es el mismo equipo con Windows reinstalado, se vuelve a conectar desde el programa y un administrador lo permite.
+- Un Extractor anterior a la v1.6.0 no manda ID.
+
+### Bitácora (`POST /bitacora`)
+Tablas en el esquema `extractor`; se crean solas:
+
+| Vista (hora de Colombia) | Qué muestra |
+|---|---|
+| `extractor.v_pcs` | Cómo está cada PC: trabajando, abierto, cerrado o sin señal; casos en curso y última línea |
+| `extractor.v_casos` | Último resultado de cada caso, motivo, cuánto tardó e intentos |
+| `extractor.v_eventos` | Todo lo que va pasando |
+| `extractor.v_errores` | Solo errores, con detalle técnico |
+
+```sql
+SELECT * FROM extractor.v_eventos WHERE id_equipo = 'SNET035' LIMIT 50;
+SELECT * FROM extractor.v_casos WHERE caso = '499330';
+```
+
+- Se borra solo lo de más de `BITACORA_DIAS` días (60). Sin nombres de pacientes, cédulas ni PDF.
+- Si la base falla responde 503 y el PC conserva los datos para mandarlos después.
+- Un PC apagado de golpe **sin** lote sigue viéndose «abierto»: mira `ultima_senal`.
+- Pruebas: `tests/test_vincular_y_bitacora.py` (con `TEST_DATABASE_URL` prueba contra una base real).
+
+**Publicar:** copia estos archivos sobre la carpeta del repositorio y corre `git add -A`, `git commit -m "Bot v10: conectar PC, bitacora y version"`, `git push`.
+Después abre una vez `/configurar-webhook` en la dirección del bot, para que los comandos nuevos salgan en el menú de Telegram.

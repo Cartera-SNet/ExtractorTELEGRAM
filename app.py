@@ -41,6 +41,10 @@ import time
 import base64
 import uuid
 import atexit
+import html
+import hashlib
+import hmac
+import secrets
 import threading
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
@@ -65,11 +69,8 @@ UMBRAL_ERRORES_ALERTA = float(os.environ.get("UMBRAL_ERRORES_ALERTA", "20"))
 # noticias, algo probablemente se congeló (red caída, Tesseract
 # colgado, etc.) en vez de seguir avanzando en silencio.
 UMBRAL_ATASCADO_MINUTOS = float(os.environ.get("UMBRAL_ATASCADO_MINUTOS", "20"))
-# Aviso de «salió una versión nueva del Extractor» (se mira el último release publicado en GitHub).
+# De dónde lee /version cuál es la última versión publicada del Extractor.
 REPO_EXTRACTOR = os.environ.get("REPO_EXTRACTOR", "Cartera-SNet/ExtractorDDigitales").strip()
-REVISION_VERSION_CADA_MIN = float(os.environ.get("REVISION_VERSION_CADA_MIN", "60"))   # cada cuánto se consulta GitHub
-RECORDATORIO_VERSION_HORAS = float(os.environ.get("RECORDATORIO_VERSION_HORAS", "24"))  # entre recordatorios
-MAX_AVISOS_VERSION = int(os.environ.get("MAX_AVISOS_VERSION", "3"))                     # 1 aviso + recordatorios, máximo
 GRACIA_NUEVO_PC_MIN = 15   # tras (re)iniciar el bot no se avisa de «PC nuevo»: al volver todos los PC no son nuevos de verdad
 _ARRANQUE_BOT = time.time()
 DIAS_PC_ACTIVO = 14   # un PC que no reporta hace más de esto deja de contarse como «desactualizado»
@@ -176,6 +177,9 @@ ARCHIVO_USUARIOS = DIR_DATOS / "usuarios_registrados.json"
 ARCHIVO_HISTORIAL = DIR_DATOS / "historial_terminados.json"
 ARCHIVO_ORDENES = DIR_DATOS / "ordenes_remotas.json"
 ARCHIVO_VERSIONES = DIR_DATOS / "versiones_extractor.json"
+ARCHIVO_NOMBRES_PC = DIR_DATOS / "nombres_pc.json"
+ARCHIVO_CLAVES_PC = DIR_DATOS / "claves_pc.json"
+ARCHIVO_EQUIPOS = DIR_DATOS / "equipos.json"
 print(f"[arranque] archivos de estado en: {DIR_DATOS} ({'disco que se conserva' if DATOS_PERSISTENTES else 'se pierden al subir un zip'})", flush=True)
 # (más abajo: con DATABASE_URL también se guarda en la base de datos y se lee de ahí; ver «Base de datos»)
 
@@ -343,6 +347,21 @@ _db_preparar()
 print(f"[arranque] base de datos: {_estado_base_de_datos()}", flush=True)
 
 
+# Datos que solo valen para un lote que ya terminó o se detuvo: si el lote vuelve a correr, se quitan.
+_CAMPOS_DE_FIN = ("detenido", "error_general", "sin_descargar", "incompletos_maestro")
+
+
+def _limpiar_lote(info: dict) -> bool:
+    """Deja el registro de un lote listo para guardar (True si cambió algo):
+    - quita «token», la clave con que el Extractor se identifica ante el bot: se revisa al llegar y no se guarda;
+    - si el lote está en marcha, quita lo que quedó de una parada anterior (si no, seguiría figurando «detenido»)."""
+    sobran = ["token"] + (list(_CAMPOS_DE_FIN) if info.get("evento") != "terminado" else [])
+    quitados = [c for c in sobran if c in info]
+    for c in quitados:
+        del info[c]
+    return bool(quitados)
+
+
 def _cargar_estado_disco():
     global LOTES
     try:
@@ -350,6 +369,10 @@ def _cargar_estado_disco():
         if datos is not None:
             LOTES.update(datos)
             print(f"[arranque] {len(LOTES)} lote(s) recuperados de estado_lotes.json", flush=True)
+            limpiados = sum([_limpiar_lote(i) for i in LOTES.values()])
+            if limpiados:                              # lo que guardaron versiones anteriores (v7 o antes)
+                _guardar_estado_disco()
+                print(f"[arranque] {limpiados} lote(s) limpiados (clave o marca de parada vieja)", flush=True)
     except Exception as e:
         print(f"[arranque] no se pudo leer estado_lotes.json: {e}", flush=True)
 
@@ -446,6 +469,242 @@ if TELEGRAM_CHAT_ID:
 
 
 # ─────────────────────────────────────────────────────────────
+# Nombres para mostrar de los PC (/renombrar)
+# ─────────────────────────────────────────────────────────────
+# El nombre REAL de cada PC es el que él mismo manda (la variable FUENTE_EXTRACTOR de ese PC). Con /renombrar un
+# administrador le pone un nombre distinto SOLO para mostrarlo en este bot. El nombre real no se toca: las órdenes
+# (detener / reanudar / reiniciar), el historial y la versión de cada PC siguen usando el real.
+NOMBRES_PC = {}           # nombre real del PC -> nombre para mostrar
+MAX_LARGO_NOMBRE_PC = 30
+ESPERA_NOMBRE = {}        # chat_id -> {"fuente": nombre real, "ts": momento}   (eligió el PC, falta escribir el nombre nuevo)
+VIGENCIA_NOMBRE_SEG = 300
+
+
+def _cargar_nombres_pc_disco():
+    try:
+        datos = _leer_guardado(ARCHIVO_NOMBRES_PC)
+        if isinstance(datos, dict):
+            NOMBRES_PC.update({str(k): str(v) for k, v in datos.items() if str(v).strip()})
+    except Exception as e:
+        print(f"[arranque] no se pudo leer nombres_pc.json: {e}", flush=True)
+
+
+def _guardar_nombres_pc_disco():
+    try:
+        _escribir_json(ARCHIVO_NOMBRES_PC, NOMBRES_PC, indent=2)
+    except Exception as e:
+        print(f"[estado] no se pudo guardar nombres_pc.json: {e}", flush=True)
+
+
+def _nombre_pc(fuente):
+    """Nombre con el que se muestra un PC: el que le puso un administrador con /renombrar, o el real."""
+    fuente = str(fuente or "").strip()
+    if not fuente:
+        return "?"
+    return NOMBRES_PC.get(fuente) or fuente
+
+
+_cargar_nombres_pc_disco()
+
+
+# ── Claves por PC (las crea /vincular; aquí solo se guarda la huella de cada una) ──
+CLAVES_PC = {}       # nombre del PC -> {"huella", "desde", "equipo", "permitido_por"}
+
+
+def _cargar_claves_pc():
+    try:
+        CLAVES_PC.update(_leer_guardado(ARCHIVO_CLAVES_PC) or {})
+    except Exception as e:
+        print(f"[arranque] no se pudo leer claves_pc.json: {e}", flush=True)
+
+
+def _guardar_claves_pc():
+    try:
+        _escribir_json(ARCHIVO_CLAVES_PC, CLAVES_PC)
+    except Exception as e:
+        print(f"[estado] no se pudo guardar claves_pc.json: {e}", flush=True)
+
+
+def _autorizado(datos) -> bool:
+    """¿Lo manda un Extractor nuestro? Vale la clave general (TELEGRAM_AVISO_TOKEN) o la clave propia de ESE PC."""
+    token = str(datos.get("token") or "").encode("utf-8")
+    if TELEGRAM_AVISO_TOKEN and hmac.compare_digest(token, TELEGRAM_AVISO_TOKEN.encode("utf-8")):
+        return True
+    propia = (CLAVES_PC.get(str(datos.get("fuente") or "").strip()) or {}).get("huella")
+    if propia and hmac.compare_digest(hashlib.sha256(token).hexdigest(), propia):
+        return True
+    return not TELEGRAM_AVISO_TOKEN and not CLAVES_PC
+
+
+_cargar_claves_pc()
+
+
+# ── ID de cada equipo: su nombre de Windows (SNET035). Es único: dos equipos no pueden compartirlo ──
+# El ID lo manda el Extractor solo (nadie lo escribe) y no cambia aunque al PC se le ponga otro nombre en el bot.
+# La «huella» distingue dos equipos que se llamen igual en Windows. El primero que llega se queda con el ID.
+EQUIPOS = {}         # ID -> {"huella", "pc": nombre con el que reporta, "desde", "visto"}
+_AVISO_ID_REPETIDO = {}      # (ID, huella) -> cuándo se avisó
+
+
+def _cargar_equipos():
+    try:
+        EQUIPOS.update(_leer_guardado(ARCHIVO_EQUIPOS) or {})
+    except Exception as e:
+        print(f"[arranque] no se pudo leer equipos.json: {e}", flush=True)
+
+
+def _guardar_equipos():
+    try:
+        _escribir_json(ARCHIVO_EQUIPOS, EQUIPOS)
+    except Exception as e:
+        print(f"[estado] no se pudo guardar equipos.json: {e}", flush=True)
+
+
+def _datos_equipo(datos):
+    """(ID, huella) tal como los manda el Extractor, ya limpios."""
+    return (re.sub(r"[^A-Z0-9._-]", "", str(datos.get("equipo") or "").upper())[:40],
+            re.sub(r"[^0-9a-f]", "", str(datos.get("huella") or ""))[:32])
+
+
+def _es_otro_equipo(eid, huella) -> bool:
+    guardada = (EQUIPOS.get(eid) or {}).get("huella")
+    return bool(guardada and huella and guardada != huella)
+
+
+def _anotar_equipo(eid, huella, pc, reemplazar=False) -> bool:
+    """Registra el equipo. False si ese ID ya es de otro (no se toca nada)."""
+    with LOCK:
+        if not reemplazar and _es_otro_equipo(eid, huella):
+            return False
+        previo = EQUIPOS.get(eid) or {}
+        nuevo = {"huella": huella or previo.get("huella", ""), "pc": pc, "desde": previo.get("desde") or time.time(), "visto": time.time()}
+        cambio = (previo.get("huella"), previo.get("pc")) != (nuevo["huella"], pc)
+        EQUIPOS[eid] = nuevo
+        if cambio:
+            _guardar_equipos()
+    return True
+
+
+def _id_de(fuente) -> str:
+    """ID del equipo que reporta con ese nombre ('' si todavía no lo ha mandado: Extractor anterior a la 1.6.0)."""
+    return next((eid for eid, e in sorted(EQUIPOS.items(), key=lambda x: -x[1].get("visto", 0)) if e.get("pc") == fuente), "")
+
+
+_cargar_equipos()
+
+
+def _pcs_conocidos():
+    """Nombres reales de todos los PC que alguna vez reportaron (por versión, lotes o historial), ordenados."""
+    nombres = set(FUENTES_VERSION)
+    nombres.update(i.get("fuente") for i in LOTES.values())
+    nombres.update(e.get("fuente") for e in HISTORIAL_TERMINADOS)
+    limpios = {str(n).strip() for n in nombres if n and str(n).strip() not in ("", "?")}
+    return sorted(limpios, key=str.lower)
+
+
+def _id_pc(fuente):
+    """Código corto y estable de un PC para los botones (Telegram limita lo que cabe en un botón)."""
+    return hashlib.sha1(str(fuente).encode("utf-8")).hexdigest()[:10]
+
+
+def _texto_pc_con_real(fuente):
+    return fuente if _nombre_pc(fuente) == fuente else f"{_nombre_pc(fuente)} ({fuente})"
+
+
+def _validar_nombre_pc(fuente, nuevo):
+    """(nombre_limpio, None) si sirve, o (None, motivo explicado para quien escribe)."""
+    limpio = " ".join(str(nuevo or "").split())
+    if not limpio:
+        return None, "No escribiste ningún nombre. Escríbelo de nuevo, o /cancelar para no cambiar nada."
+    if len(limpio) > MAX_LARGO_NOMBRE_PC:
+        return None, (f"Ese nombre es muy largo ({len(limpio)} letras). Usa máximo {MAX_LARGO_NOMBRE_PC}. "
+                      "Escríbelo de nuevo, o /cancelar.")
+    if any(c in limpio for c in "<>&") or any(ord(c) < 32 for c in limpio):
+        return None, "Ese nombre tiene signos que no puedo mostrar (< > &). Escríbelo de nuevo sin ellos, o /cancelar."
+    if limpio == fuente:
+        return limpio, None                      # es el nombre original: equivale a quitar el nombre nuevo
+    otros = [p for p in _pcs_conocidos() if p != fuente] + [v for k, v in NOMBRES_PC.items() if k != fuente]
+    if any(limpio.lower() == o.lower() for o in otros):
+        return None, "Ya hay otro PC que se muestra con ese nombre. Escribe uno distinto, o /cancelar."
+    return limpio, None
+
+
+def _iniciar_renombrar(chat_id):
+    if not _es_admin(chat_id):
+        _enviar_mensaje(chat_id, "🔒 Solo los administradores del bot pueden cambiar el nombre de un PC. "
+                                 "Pídeselo a un administrador.")
+        return
+    pcs = _pcs_conocidos()
+    if not pcs:
+        _enviar_mensaje(chat_id, "Todavía ningún PC ha reportado al bot, así que no hay nada que renombrar. "
+                                 "Aparecen aquí cuando el Extractor de ese PC manda su primer aviso.")
+        return
+    botones = [(_texto_pc_con_real(p), f"renpc:{_id_pc(p)}") for p in pcs]
+    _enviar_mensaje(chat_id, "¿A cuál PC le quieres cambiar el nombre? (Es solo cómo se ve en este bot.)", botones=botones)
+
+
+def _elegir_pc_para_renombrar(chat_id, id_pc):
+    if not _es_admin(chat_id):
+        _enviar_mensaje(chat_id, "🔒 Solo los administradores del bot pueden cambiar el nombre de un PC.")
+        return
+    fuente = next((p for p in _pcs_conocidos() if _id_pc(p) == id_pc), None)
+    if not fuente:
+        _enviar_mensaje(chat_id, "Ese PC ya no está en la lista. Escribe /renombrar para ver la lista de nuevo.")
+        return
+    ESPERA_NOMBRE[str(chat_id)] = {"fuente": fuente, "ts": time.time()}
+    actual = html.escape(_nombre_pc(fuente))
+    texto = (f"✏️ Vas a cambiar el nombre de <b>{actual}</b>.\n\n"
+             f"Escribe ahora el nombre nuevo (máximo {MAX_LARGO_NOMBRE_PC} letras). Por ejemplo: <b>PC VICTOR</b>")
+    if _nombre_pc(fuente) != fuente:
+        texto += f"\n\nPara volver al nombre original (<b>{html.escape(fuente)}</b>) escribe /original."
+    texto += "\nPara no cambiar nada escribe /cancelar."
+    _enviar_mensaje(chat_id, texto)
+
+
+def _tiene_nombre_pendiente(chat_id) -> bool:
+    pend = ESPERA_NOMBRE.get(str(chat_id))
+    if pend and time.time() - pend["ts"] > VIGENCIA_NOMBRE_SEG:
+        ESPERA_NOMBRE.pop(str(chat_id), None)
+        return False
+    return bool(pend)
+
+
+def _quitar_nombre_pc(chat_id, fuente):
+    with LOCK:
+        NOMBRES_PC.pop(fuente, None)
+        _guardar_nombres_pc_disco()
+    ESPERA_NOMBRE.pop(str(chat_id), None)
+    _enviar_mensaje(chat_id, f"✅ Listo: ese PC vuelve a mostrarse con su nombre original, <b>{html.escape(fuente)}</b>.")
+
+
+def _procesar_nombre_nuevo(chat_id, texto_original):
+    """Recibe el nombre que escribió un administrador. Si no sirve, le explica y sigue esperando."""
+    pend = ESPERA_NOMBRE.get(str(chat_id))
+    if not pend or not _es_admin(chat_id):
+        ESPERA_NOMBRE.pop(str(chat_id), None)
+        return
+    fuente = pend["fuente"]
+    limpio, motivo = _validar_nombre_pc(fuente, texto_original)
+    if motivo:
+        pend["ts"] = time.time()
+        _enviar_mensaje(chat_id, "⚠️ " + motivo)
+        return
+    if limpio == fuente:
+        _quitar_nombre_pc(chat_id, fuente)
+        return
+    with LOCK:
+        NOMBRES_PC[fuente] = limpio
+        _guardar_nombres_pc_disco()
+    ESPERA_NOMBRE.pop(str(chat_id), None)
+    _enviar_mensaje(
+        chat_id,
+        f"✅ Listo: <b>{html.escape(fuente)}</b> ahora se muestra como <b>{html.escape(limpio)}</b> en todos los mensajes "
+        "del bot (estado, imagen, avisos y órdenes).\n\n"
+        "El PC en sí no cambió: sigue recibiendo sus órdenes y guardando su historial igual que antes."
+    )
+
+
+# ─────────────────────────────────────────────────────────────
 # Utilidades para hablar con la API de Telegram
 # ─────────────────────────────────────────────────────────────
 def _enviar_mensaje(chat_id, texto: str, botones=None):
@@ -493,16 +752,21 @@ def _enviar_a_todos(texto: str):
 def _enviar_foto(chat_id, contenido_bytes: bytes, texto_pie: str = ""):
     """Manda la tarjeta de estado como foto PNG (sendPhoto)."""
     if not TELEGRAM_BOT_TOKEN or not chat_id:
-        return
+        return False
+    jpg = contenido_bytes[:2] == b"\xff\xd8"
     try:
-        req_lib.post(
+        r = req_lib.post(
             f"{API_TELEGRAM}/sendPhoto",
             data={"chat_id": chat_id, "caption": texto_pie, "parse_mode": "HTML"},
-            files={"photo": ("estado.png", contenido_bytes, "image/png")},
+            files={"photo": ("pantalla.jpg", contenido_bytes, "image/jpeg") if jpg else ("estado.png", contenido_bytes, "image/png")},
             timeout=20,
         )
+        if not r.ok:
+            print(f"[telegram] no aceptó la foto para {chat_id}: {r.status_code}", flush=True)
+        return bool(r.ok)
     except Exception as e:
-        print(f"[telegram] error enviando foto a {chat_id}: {e}", flush=True)
+        print(f"[telegram] error enviando foto a {chat_id}: {type(e).__name__}", flush=True)
+        return False
 
 
 def _enviar_documento(chat_id, nombre_archivo: str, contenido_bytes: bytes, texto_pie: str = ""):
@@ -511,16 +775,20 @@ def _enviar_documento(chat_id, nombre_archivo: str, contenido_bytes: bytes, text
     endpoint necesita multipart/form-data (el archivo va como
     'files', no como json)."""
     if not TELEGRAM_BOT_TOKEN or not chat_id:
-        return
+        return False
     try:
-        req_lib.post(
+        r = req_lib.post(
             f"{API_TELEGRAM}/sendDocument",
             data={"chat_id": chat_id, "caption": texto_pie, "parse_mode": "HTML"},
             files={"document": (nombre_archivo, contenido_bytes)},
-            timeout=20,
+            timeout=50,
         )
+        if not r.ok:
+            print(f"[telegram] no aceptó el archivo para {chat_id}: {r.status_code}", flush=True)
+        return bool(r.ok)
     except Exception as e:
-        print(f"[telegram] error enviando documento a {chat_id}: {e}", flush=True)
+        print(f"[telegram] error enviando documento a {chat_id}: {type(e).__name__}", flush=True)
+        return False
 
 
 def _enviar_documento_a_todos(nombre_archivo: str, contenido_bytes: bytes, texto_pie: str = ""):
@@ -558,6 +826,14 @@ def _configurar_comandos():
         {"command": "imagen", "description": "Una imagen con la barra de progreso del lote"},
         {"command": "resumen", "description": "Balance de todos los lotes terminados hoy"},
         {"command": "quien", "description": "Qué PCs tienen un proceso activo ahora"},
+        {"command": "version", "description": "Versión de cada PC y cuáles faltan por actualizar"},
+        {"command": "errores", "description": "Casos con error y su motivo"},
+        {"command": "caso", "description": "Buscar un caso: /caso 499330"},
+        {"command": "pendientes", "description": "Excel con los casos por repetir"},
+        {"command": "excel", "description": "Excel de resultados de un lote"},
+        {"command": "log", "description": "Registro de un PC"},
+        {"command": "pantalla", "description": "Foto de la pantalla de un PC"},
+        {"command": "renombrar", "description": "Cambiar el nombre con que se ve un PC (administradores)"},
         {"command": "eliminar", "description": "Borrar de la lista un lote ya terminado"},
         {"command": "detener", "description": "Detener un lote en proceso (pide contraseña)"},
         {"command": "reanudar", "description": "Reanudar un lote detenido (pide contraseña)"},
@@ -612,6 +888,10 @@ _PALABRAS_CLAVE_AYUDA = ("/start", "/help", "/ayuda", "ayuda", "que puedes hacer
 
 def _coincide_alguna(texto, lista):
     return any(palabra in texto for palabra in lista)
+
+
+_PALABRAS_RENOMBRAR = ("renombrar pc", "cambiar nombre del pc", "cambiar el nombre del pc", "cambiar nombre de un pc",
+                       "cambiar el nombre de un pc", "cambiarle el nombre al pc", "ponerle nombre al pc")
 
 
 def _es_pregunta_de_estado(texto: str) -> bool:
@@ -903,7 +1183,7 @@ def _generar_imagen_estado(clave_lote: str):
     texto(x_txt, 76, titulo, fuente(25, True), c_titulo)
     etiqueta = f"{info.get('empresa') or '?'} · {info.get('servidor') or '?'} · {info.get('total_casos') or total or '?'} Casos"
     texto(x_txt, 114, etiqueta, fuente(23, True), c_navy)
-    sub = f"Fuente: {info.get('fuente') or '?'}" + (f"  ·  {info['empresa']}" if info.get("empresa") else "")
+    sub = f"Fuente: {_nombre_pc(info.get('fuente'))}" + (f"  ·  {info['empresa']}" if info.get("empresa") else "")
     texto(x_txt, 154, sub, fuente(19), c_tenue)
     if info.get("version"):
         texto(x_txt, 187, f"Extractor v{info['version']}", fuente(19), c_tenue)
@@ -1059,7 +1339,7 @@ def _texto_estado(clave_lote: str) -> str:
 
     lineas = [
         f"<b>{_etiqueta_lote(info)}</b>",
-        f"Fuente: {info.get('fuente', '?')}",
+        f"Fuente: {_nombre_pc(info.get('fuente'))}",
         f"Usuario: {info.get('usuario', '?')}",
         "",
     ]
@@ -1076,10 +1356,7 @@ def _texto_estado(clave_lote: str) -> str:
     lineas.append(f"Avance: {procesados} / {total} ({pct}%)")
     lineas.append(f"OK: {ok} · Error: {err}")
     if info.get("version"):
-        publicada = _ULTIMA_PUBLICADA["version"]
-        atrasada = (publicada and _version_tupla(info["version"]) is not None
-                    and _version_tupla(info["version"]) < (_version_tupla(publicada) or (0, 0, 0)))
-        lineas.append(f"Extractor: v{info['version']}" + (f" ⚠️ hay una más nueva (v{publicada})" if atrasada else ""))
+        lineas.append(f"Extractor: v{info['version']}")      # si hay una más nueva solo se dice en /version
     if info.get("modo_busqueda"):
         lineas.append(f"Búsqueda: {info['modo_busqueda']}")
     if info.get("evento") == "terminado" and (info.get("sin_descargar") or info.get("incompletos_maestro")):
@@ -1163,7 +1440,7 @@ def _revisar_lotes_atascados():
         _enviar_a_todos(
             f"⏱ <b>Posible lote atascado</b>\n\n"
             f"<b>{_etiqueta_lote(info)}</b>\n"
-            f"Fuente: {info.get('fuente', '?')}\n\n"
+            f"Fuente: {_nombre_pc(info.get('fuente'))}\n\n"
             f"Lleva {minutos:.0f} minutos sin reportar ningún avance nuevo "
             f"-- si el Extractor sigue corriendo, puede valer la pena revisarlo."
         )
@@ -1183,7 +1460,7 @@ def _texto_quien_activo():
         total, ok, err = stats.get("total", 0), stats.get("ok", 0), stats.get("err", 0)
         procesados = ok + err
         lineas.append(
-            f"• {info.get('fuente', '?')} — {_etiqueta_lote(info)} "
+            f"• {_nombre_pc(info.get('fuente'))} — {_etiqueta_lote(info)} "
             f"({procesados}/{total})"
         )
     return "\n".join(lineas)
@@ -1245,7 +1522,7 @@ def _texto_resumen_dia(fecha_str=None):
 def recibir_aviso():
     datos = request.get_json(silent=True) or {}
 
-    if TELEGRAM_AVISO_TOKEN and datos.get("token") != TELEGRAM_AVISO_TOKEN:
+    if not _autorizado(datos):
         return jsonify({"ok": False, "error": "token inválido"}), 403
 
     clave_lote = datos.get("clave_lote")
@@ -1253,7 +1530,6 @@ def recibir_aviso():
         return jsonify({"ok": False, "error": "falta clave_lote"}), 400
 
     _registrar_y_avisar_pc(datos.get("fuente"), datos.get("version"))
-    _disparar_revision_version()
 
     # Caso especial: "borrado" -- cuando alguien le da al botón "Borrar
     # progreso" en el Extractor, ese lote deja de existir DE VERDAD, no
@@ -1271,7 +1547,7 @@ def recibir_aviso():
             _enviar_a_todos(
                 f"🗑 <b>Progreso borrado</b>\n\n"
                 f"<b>{_etiqueta_lote({**info_borrada, **datos})}</b>\n"
-                f"Fuente: {datos.get('fuente', info_borrada.get('fuente', '?'))}\n\n"
+                f"Fuente: {_nombre_pc(datos.get('fuente') or info_borrada.get('fuente'))}\n\n"
                 f"Ya no hay ningún proceso activo para este lote."
             )
         return jsonify({"ok": True})
@@ -1280,6 +1556,7 @@ def recibir_aviso():
         info = LOTES.get(clave_lote, {})
         inicio_previo = info.get("_inicio_timestamp")  # se preserva entre avisos, ver abajo
         info.update(datos)
+        _limpiar_lote(info)      # nunca se guarda la clave; y si el lote volvió a correr, ya no está «detenido»
         info["_timestamp"] = time.time()
         info["_ultima_actualizacion"] = _ahora_colombia().strftime("%Y-%m-%d %H:%M:%S")
         # "_inicio_timestamp": el momento real en que este lote empezó
@@ -1307,7 +1584,7 @@ def recibir_aviso():
         _enviar_a_todos(
             f"▶️ <b>Lote iniciado</b>\n\n"
             f"<b>{_etiqueta_lote(info)}</b>\n"
-            f"Fuente: {datos.get('fuente', info.get('fuente', '?'))}\n"
+            f"Fuente: {_nombre_pc(datos.get('fuente') or info.get('fuente'))}\n"
             f"Casos: {total}\n\n"
             f"Te aviso cuando termine (o si se atasca). También puedes escribir /estado."
         )
@@ -1317,7 +1594,7 @@ def recibir_aviso():
     if _evt_token in ("token_renovado", "token_pausa", "token_reanudado", "token_error", "token_aviso"):
         _msg = (datos.get("mensaje") or "").strip()
         _etiq = _etiqueta_lote(info) if info else (clave_lote or "—")
-        _fuente = datos.get("fuente") or (info or {}).get("fuente") or "?"
+        _fuente = _nombre_pc(datos.get("fuente") or (info or {}).get("fuente"))
         _iconos = {
             "token_renovado": "🔄",
             "token_pausa": "⏸",
@@ -1395,6 +1672,21 @@ def webhook_telegram():
             _registrar_usuario(chat_id)
         _responder_callback(cq["id"])
 
+        if data.startswith("renpc:"):
+            if chat_id:
+                _elegir_pc_para_renombrar(chat_id, data[len("renpc:"):])
+            return jsonify({"ok": True})
+
+        if data.startswith("vin:"):
+            if chat_id:
+                _manejar_callback_vincular(chat_id, data)
+            return jsonify({"ok": True})
+
+        if data.startswith("con:"):
+            if chat_id:
+                _manejar_callback_consulta(chat_id, data)
+            return jsonify({"ok": True})
+
         if data.startswith(("ord:", "okord:")) or data == "cancelar-orden":
             if chat_id:
                 _manejar_callback_orden(chat_id, data)
@@ -1457,7 +1749,8 @@ def webhook_telegram():
     mensaje = update.get("message", {})
     chat_id = mensaje.get("chat", {}).get("id")
     texto = (mensaje.get("text") or "").strip().lower()
-    print(f"[webhook] mensaje recibido de {chat_id}: {texto[:50]!r}", flush=True)
+    # Si se le pidió la contraseña, lo que escribió puede ser la contraseña: no se anota en el registro de Railway.
+    print(f"[webhook] mensaje recibido de {chat_id}: {'(contraseña, no se anota)' if _tiene_clave_pendiente(chat_id) else repr(texto[:50])}", flush=True)
 
     if not chat_id:
         # Update sin chat identificable (raro, pero no debe tronar) --
@@ -1469,15 +1762,44 @@ def webhook_telegram():
     # "lote terminado" push).
     es_nuevo = _registrar_usuario(chat_id)
 
+    if _tiene_nombre_pendiente(chat_id):
+        if texto.startswith("/original"):
+            if _es_admin(chat_id):
+                _quitar_nombre_pc(chat_id, ESPERA_NOMBRE[str(chat_id)]["fuente"])
+            else:
+                ESPERA_NOMBRE.pop(str(chat_id), None)
+            return jsonify({"ok": True})
+        if texto.startswith("/"):                      # escribió otro comando: se abandona el cambio de nombre
+            ESPERA_NOMBRE.pop(str(chat_id), None)
+            if texto.startswith("/cancelar"):
+                _enviar_mensaje(chat_id, "De acuerdo, no se cambió ningún nombre.")
+                return jsonify({"ok": True})
+        else:
+            _procesar_nombre_nuevo(chat_id, (mensaje.get("text") or "").strip())
+            return jsonify({"ok": True})
+
+    if texto.startswith("/renombrar") or _coincide_alguna(texto, _PALABRAS_RENOMBRAR):
+        _iniciar_renombrar(chat_id)
+        return jsonify({"ok": True})
+
     if _tiene_clave_pendiente(chat_id):
         if texto.startswith("/"):                      # escribió otro comando: se abandona la orden
             _cancelar_clave_pendiente(chat_id)
             if texto.startswith("/cancelar"):
-                _enviar_mensaje(chat_id, "De acuerdo, no se envió ninguna orden.")
+                _enviar_mensaje(chat_id, "De acuerdo, cancelado.")
                 return jsonify({"ok": True})
         else:
             _procesar_intento_clave(chat_id, (mensaje.get("text") or "").strip(), mensaje.get("message_id"))
             return jsonify({"ok": True})
+
+    if re.fullmatch(r"/versi[oó]n(@\w+)?", texto):      # solo con el comando: nunca sale por su cuenta
+        _enviar_mensaje(chat_id, _texto_versiones())
+        return jsonify({"ok": True})
+
+    consulta = _detectar_consulta(texto)
+    if consulta:
+        _iniciar_consulta(chat_id, *consulta)
+        return jsonify({"ok": True})
 
     orden_pedida = _detectar_orden(texto)
     if orden_pedida:
@@ -1501,11 +1823,20 @@ def webhook_telegram():
             "• \"resumen del día\", \"cómo nos fue hoy\" — el balance de todos los "
             "lotes terminados hoy (/resumen).\n"
             "• \"¿quién está trabajando?\" — qué PCs tienen algo activo (/quien).\n"
+            "• /version — la versión de cada PC y cuáles faltan por actualizar.\n"
             "• \"mándame una imagen\" — una tarjeta con la barra de progreso "
             "del lote (/imagen; no es una captura de pantalla del Extractor, "
             "es un gráfico generado con los mismos datos).\n"
             "• \"elimina el lote\" — borra de la lista un lote ya terminado, "
-            "pidiendo confirmación antes (/eliminar).\n\n"
+            "pidiendo confirmación antes (/eliminar).\n"
+            "• /renombrar — cambia el nombre con que se ve un PC en el bot (solo administradores).\n\n"
+            "<b>Ver más detalle (pide contraseña)</b>:\n"
+            "• /errores — los casos que fallaron y por qué.\n"
+            "• /caso 499330 — qué pasó con un caso (también sirve escribir solo el número).\n"
+            "• /pendientes — Excel con los casos por repetir, listo para volver a cargar.\n"
+            "• /excel — Excel de resultados.\n"
+            "• /log — el registro de un PC.\n"
+            "• /pantalla — foto de lo que muestra un PC.\n\n"
             "<b>Órdenes (piden contraseña)</b>:\n"
             "• /detener — detiene un lote en proceso.\n"
             "• /reanudar — retoma un lote detenido donde quedó.\n"
@@ -1583,14 +1914,11 @@ def webhook_telegram():
 # confirmar con un botón; (3) la orden solo la recoge quien conozca TELEGRAM_AVISO_TOKEN;
 # (4) una orden no recogida en VIGENCIA_ORDEN_SEG se descarta.
 # ─────────────────────────────────────────────────────────────
-# Versiones del Extractor: qué versión corre cada PC y aviso de «salió una nueva»
+# Versiones del Extractor: qué versión corre cada PC (se consulta con /version)
 # ─────────────────────────────────────────────────────────────
-# Cada PC manda su `version` en los avisos y en la consulta de órdenes (el Extractor v1.2.1 o más nuevo). El bot mira
-# GitHub (último release) cada REVISION_VERSION_CADA_MIN minutos y, si hay una más nueva que la que algún PC reporta,
-# avisa a todos los registrados: UN aviso y recordatorios diarios, máximo MAX_AVISOS_VERSION, mientras algún PC siga atrás.
+# Cada PC manda su `version` en los avisos y en la consulta de órdenes (el Extractor v1.2.1 o más nuevo). El bot la anota.
+# NO hay avisos ni recordatorios automáticos de versión: GitHub solo se consulta cuando alguien escribe /version.
 FUENTES_VERSION = {}     # fuente -> {"version": "1.2.1", "visto": timestamp}
-AVISO_VERSION = {"ultima": "", "avisos": 0, "ts": 0.0}   # estado de los avisos de la última versión conocida
-_REVISION_VERSION = {"ts": 0.0, "en_curso": False}
 _ULTIMA_PUBLICADA = {"version": ""}                      # última versión publicada en GitHub vista por el bot
 
 
@@ -1602,8 +1930,7 @@ def _version_tupla(texto):
 
 def _guardar_versiones_disco():
     try:
-        _escribir_json(ARCHIVO_VERSIONES, {"fuentes": FUENTES_VERSION, "aviso": AVISO_VERSION,
-                                           "publicada": _ULTIMA_PUBLICADA["version"]})
+        _escribir_json(ARCHIVO_VERSIONES, {"fuentes": FUENTES_VERSION, "publicada": _ULTIMA_PUBLICADA["version"]})
     except Exception as e:
         print(f"[versiones] no se pudo guardar versiones_extractor.json: {e}", flush=True)
 
@@ -1613,7 +1940,6 @@ def _cargar_versiones_disco():
         d = _leer_guardado(ARCHIVO_VERSIONES)
         if d is not None:
             FUENTES_VERSION.update(d.get("fuentes") or {})
-            AVISO_VERSION.update(d.get("aviso") or {})
             _ULTIMA_PUBLICADA["version"] = d.get("publicada") or ""
     except Exception as e:
         print(f"[versiones] no se pudo leer versiones_extractor.json: {e}", flush=True)
@@ -1639,7 +1965,7 @@ def _avisar_pc_nuevo(fuente):
     version = FUENTES_VERSION.get(fuente, {}).get("version") or ""
     _enviar_a_todos(
         f"🖥 <b>Nuevo PC conectado</b>\n\n"
-        f"Nombre: <b>{fuente}</b>\n"
+        f"Nombre: <b>{_nombre_pc(fuente)}</b>\n"
         + (f"Extractor: v{version}" if version else "Extractor: versión anterior a la 1.2.1 (no informa su versión)")
         + "\n\nYa recibirá y mandará avisos como los demás."
     )
@@ -1656,21 +1982,6 @@ def _registrar_y_avisar_pc(fuente, version):
     return False
 
 
-def _pcs_desactualizados(ultima):
-    """[(fuente, version)] de los PC vistos hace poco cuya versión es anterior a `ultima`."""
-    objetivo = _version_tupla(ultima)
-    if objetivo is None:
-        return []
-    limite = time.time() - DIAS_PC_ACTIVO * 86400
-    atrasados = []
-    with LOCK:
-        for fuente, d in FUENTES_VERSION.items():
-            t = _version_tupla(d.get("version"))
-            if d.get("visto", 0) >= limite and t is not None and t < objetivo:
-                atrasados.append((fuente, d["version"]))
-    return sorted(atrasados)
-
-
 def _consultar_ultima_version():
     """Última versión publicada en GitHub (release más reciente, sin borradores ni pre-release). None si falla."""
     try:
@@ -1685,62 +1996,62 @@ def _consultar_ultima_version():
         return None
 
 
-def _revisar_version_nueva(ahora=None):
-    """Una revisión: consulta GitHub y manda el aviso o recordatorio que toque. Pensada para llamarse en un hilo."""
-    ahora = ahora if ahora is not None else time.time()
-    ultima = _consultar_ultima_version()
-    if not ultima:
-        return False
-    enviar = None
-    with LOCK:
-        _ULTIMA_PUBLICADA["version"] = ultima
-        if not AVISO_VERSION["ultima"]:
-            # Primera vez que el bot ve una versión: solo la anota (no avisa de algo que ya existía al instalar el bot).
-            AVISO_VERSION.update(ultima=ultima, avisos=MAX_AVISOS_VERSION, ts=ahora)
-        elif _version_tupla(ultima) > (_version_tupla(AVISO_VERSION["ultima"]) or (0, 0, 0)):
-            AVISO_VERSION.update(ultima=ultima, avisos=0, ts=0.0)      # salió una nueva: se reinician los avisos
-    if AVISO_VERSION["ultima"] == ultima:
-        atrasados = _pcs_desactualizados(ultima)
+def _hace_cuanto(ts) -> str:
+    seg = max(0, time.time() - ts)
+    if seg < 120:
+        return "conectado ahora"
+    if seg < 3600:
+        return f"visto hace {int(seg // 60)} min"
+    if seg < 86400:
+        return f"visto hace {int(seg // 3600)} h"
+    dias = int(seg // 86400)
+    return f"visto hace {dias} día" + ("s" if dias != 1 else "")
+
+
+def _texto_versiones() -> str:
+    """/version: la última publicada en GitHub y qué versión tiene cada PC. Solo sale al pedirla; no hay avisos automáticos."""
+    recien = _consultar_ultima_version()
+    if recien and recien != _ULTIMA_PUBLICADA["version"]:
         with LOCK:
-            n, ts = AVISO_VERSION["avisos"], AVISO_VERSION["ts"]
-            if n == 0:
-                enviar = ("nueva", atrasados)
-            elif n < MAX_AVISOS_VERSION and atrasados and ahora - ts >= RECORDATORIO_VERSION_HORAS * 3600:
-                enviar = ("recordatorio", atrasados)
-            if enviar:
-                AVISO_VERSION.update(avisos=n + 1, ts=ahora)
+            _ULTIMA_PUBLICADA["version"] = recien
             _guardar_versiones_disco()
-    if enviar:
-        tipo, atrasados = enviar
-        titulo = "🆕 <b>Salió una versión nueva del Extractor</b>" if tipo == "nueva" else "⏰ <b>Recordatorio: hay PC sin actualizar</b>"
-        lineas = [titulo, "", f"Última versión: <b>v{ultima}</b>"]
-        if atrasados:
-            lineas.append("PC con una versión anterior:")
-            lineas += [f"• {f} — v{v}" for f, v in atrasados]
-        lineas += ["", "En cada PC: botón «Actualizaciones» del programa (nube con flecha) → Buscar → Instalar."]
-        _enviar_a_todos("\n".join(lineas))
-    return bool(enviar)
-
-
-def _disparar_revision_version():
-    """Llamada barata desde los avisos/consultas: como mucho una revisión cada REVISION_VERSION_CADA_MIN minutos y en
-    un hilo aparte (nunca retrasa la respuesta al Extractor)."""
-    ahora = time.time()
+    ultima = _ULTIMA_PUBLICADA["version"]
+    objetivo = _version_tupla(ultima)
     with LOCK:
-        if _REVISION_VERSION["en_curso"] or ahora - _REVISION_VERSION["ts"] < REVISION_VERSION_CADA_MIN * 60:
-            return False
-        _REVISION_VERSION.update(ts=ahora, en_curso=True)
-
-    def _correr():
-        try:
-            _revisar_version_nueva(ahora)
-        except Exception as e:
-            print(f"[versiones] error en la revisión: {e}", flush=True)
-        finally:
-            _REVISION_VERSION["en_curso"] = False
-
-    threading.Thread(target=_correr, name="revision-version", daemon=True).start()
-    return True
+        fuentes = {f: dict(d) for f, d in FUENTES_VERSION.items()}
+        lotes = [dict(i) for i in LOTES.values()]
+    if not fuentes:
+        return "Todavía ningún PC ha reportado al bot."
+    corriendo = set()
+    for i in lotes:                                  # un aviso de lote también cuenta como «visto»
+        d = fuentes.get(i.get("fuente"))
+        if d is None:
+            continue
+        d["visto"] = max(d.get("visto", 0), i.get("_timestamp", 0))
+        if i.get("evento") != "terminado" and time.time() - i.get("_timestamp", 0) < UMBRAL_ATASCADO_MINUTOS * 60:
+            corriendo.add(i.get("fuente"))
+    grupos = {"falta": [], "sin": [], "dia": [], "inactivo": []}
+    for f, d in sorted(fuentes.items(), key=lambda x: _nombre_pc(x[0]).lower()):
+        t = _version_tupla(d.get("version"))
+        linea = f"• {(_id_de(f) + ' · ') if _id_de(f) else ''}<b>{html.escape(_nombre_pc(f))}</b> — {'v' + d['version'] if t else 'versión desconocida'} · {_hace_cuanto(d.get('visto', 0))}"
+        if time.time() - d.get("visto", 0) > DIAS_PC_ACTIVO * 86400:
+            grupos["inactivo"].append(linea)
+        elif t is None or objetivo is None:
+            grupos["sin"].append(linea)
+        elif t < objetivo:
+            grupos["falta"].append(linea + ("\n   Tiene un lote corriendo: actualízalo cuando termine." if f in corriendo else ""))
+        else:
+            grupos["dia"].append(linea)
+    lineas = ["🆙 <b>Versiones del Extractor</b>", "",
+              f"Última publicada: <b>v{ultima}</b>" + ("" if recien else " (no pude consultar GitHub ahora; es la última que vi)")
+              if ultima else "No pude consultar en GitHub cuál es la última publicada."]
+    for clave, titulo in (("falta", "⚠️ <b>Faltan por actualizar</b>"), ("sin", "❔ <b>Sin comparar</b>"),
+                          ("dia", "✅ <b>Al día</b>"), ("inactivo", f"💤 <b>Sin reportar hace más de {DIAS_PC_ACTIVO:g} días</b>")):
+        if grupos[clave]:
+            lineas += ["", f"{titulo} ({len(grupos[clave])})", *grupos[clave]]
+    if grupos["falta"]:
+        lineas += ["", "Cómo se actualiza: en ese PC, botón «Actualizaciones» (la nube) → Buscar → Instalar."]
+    return "\n".join(lineas)
 
 
 _cargar_versiones_disco()
@@ -1840,7 +2151,6 @@ def _borrar_mensaje(chat_id, message_id):
 
 def _procesar_intento_clave(chat_id, texto_original: str, message_id):
     """El chat tenía una orden esperando contraseña y escribió algo: ¿es la clave?"""
-    import hmac
     clave_chat = str(chat_id)
     espera = _segundos_bloqueado(chat_id)
     if espera:
@@ -1853,6 +2163,10 @@ def _procesar_intento_clave(chat_id, texto_original: str, message_id):
     if hmac.compare_digest(texto_original.encode("utf-8"), TELEGRAM_CLAVE_ORDENES.encode("utf-8")) and TELEGRAM_CLAVE_ORDENES:
         INTENTOS_CLAVE.pop(clave_chat, None)
         _cancelar_clave_pendiente(chat_id)
+        if pend.get("consulta"):
+            CONSULTA_PERMITIDA[clave_chat] = time.time() + CONSULTA_HORAS * 3600
+            _elegir_destino_consulta(chat_id, *pend["consulta"])
+            return
         if not LOTES.get(pend["clave_lote"]):
             _enviar_mensaje(chat_id, "Ese lote ya no está en la lista.")
             return
@@ -1864,7 +2178,7 @@ def _procesar_intento_clave(chat_id, texto_original: str, message_id):
         est["n"] = 0
         est["hasta"] = time.time() + BLOQUEO_CLAVE_SEG
         _cancelar_clave_pendiente(chat_id)
-        _enviar_mensaje(chat_id, f"🔒 Contraseña incorrecta {MAX_INTENTOS_CLAVE} veces. Orden cancelada y bloqueado {BLOQUEO_CLAVE_SEG // 60} min.")
+        _enviar_mensaje(chat_id, f"🔒 Contraseña incorrecta {MAX_INTENTOS_CLAVE} veces. Cancelado y bloqueado {BLOQUEO_CLAVE_SEG // 60} min.")
     else:
         _enviar_mensaje(chat_id, f"❌ Contraseña incorrecta ({est['n']}/{MAX_INTENTOS_CLAVE}). Inténtalo de nuevo o escribe /cancelar.")
 
@@ -1917,7 +2231,7 @@ def _iniciar_flujo_orden(chat_id, comando: str):
         (clave,) = candidatos.keys()
         _pedir_confirmacion_orden(chat_id, comando, clave)
         return
-    botones = [(_etiqueta_lote(i) + f" · {i.get('fuente', '?')}", f"ord:{_clave_corta(comando)}:{c}") for c, i in candidatos.items()]
+    botones = [(_etiqueta_lote(i) + f" · {_nombre_pc(i.get('fuente'))}", f"ord:{_clave_corta(comando)}:{c}") for c, i in candidatos.items()]
     _enviar_mensaje(chat_id, f"¿Cuál lote quieres {comando}?", botones=botones)
 
 
@@ -1935,7 +2249,7 @@ def _pedir_confirmacion_orden(chat_id, comando: str, clave_lote: str):
     _enviar_mensaje(
         chat_id,
         f"¿Seguro que quieres <b>{NOMBRE_ORDEN[comando]}</b> este lote?\n\n"
-        f"<b>{_etiqueta_lote(info)}</b>\nFuente: {info.get('fuente', '?')}{extra}",
+        f"<b>{_etiqueta_lote(info)}</b>\nFuente: {_nombre_pc(info.get('fuente'))}{extra}",
         botones=[("✅ Sí, enviar la orden", f"okord:{_clave_corta(comando)}:{clave_lote}"), ("❌ No, cancelar", "cancelar-orden")],
     )
 
@@ -1983,21 +2297,590 @@ def _encolar_y_avisar(chat_id, comando: str, clave_lote: str):
     orden = _crear_orden(comando, clave_lote, chat_id)
     _enviar_mensaje(
         chat_id,
-        f"📨 Orden <b>{NOMBRE_ORDEN[comando]}</b> enviada a <b>{orden['fuente'] or '?'}</b>.\n"
+        f"📨 Orden <b>{NOMBRE_ORDEN[comando]}</b> enviada a <b>{_nombre_pc(orden['fuente'])}</b>.\n"
         f"El Extractor la recoge en unos segundos (hasta ~15 s) y te aviso cuando la ejecute. "
         f"Si no responde en {VIGENCIA_ORDEN_SEG // 60} min, se descarta."
     )
+
+
+# ─────────────────────────────────────────────────────────────
+# Consultas a un PC (v9): /errores /caso /pendientes /excel /log /pantalla
+# ─────────────────────────────────────────────────────────────
+# Viajan por la misma cola que las órdenes, pero solo LEEN: el Extractor de ese PC prepara la respuesta y la manda a
+# /comandos/resultado (con el archivo dentro, si lleva). El bot la reenvía a quien la pidió y NO guarda el archivo.
+#
+# Quién puede: los administradores, o quien escriba la contraseña de órdenes (vale CONSULTA_HORAS horas en ese chat).
+# Se exige porque los archivos y la foto pueden traer datos de pacientes, y cualquiera puede escribirle al bot.
+# Las fotos que un PC manda solo al detenerse (/foto-parada) van ÚNICAMENTE a los administradores.
+CONSULTAS = {"errores": "e", "pendientes": "p", "excel": "x", "log": "l", "pantalla": "f", "caso": "c"}
+CONSULTA_DE = {v: k for k, v in CONSULTAS.items()}
+NOMBRE_CONSULTA = {"errores": "los casos con error", "pendientes": "los casos por repetir", "excel": "el Excel de resultados",
+                   "log": "el registro", "pantalla": "la foto de la pantalla", "caso": "el caso"}
+VERSION_CONSULTAS = (1, 6, 0)          # el Extractor responde consultas desde esta versión
+PC_CONECTADO_SEG = 90                  # un Extractor abierto pregunta cada ~10 s: si calla más que esto, está cerrado
+CONSULTA_HORAS = float(os.environ.get("CONSULTA_HORAS", "12"))
+MAX_FOTO_PARADA_SEG = 60               # máximo una foto de parada por PC en este tiempo
+CONSULTA_PERMITIDA = {}                # chat_id -> hasta cuándo (solo memoria: si el bot se reinicia, se pide otra vez)
+BUSQUEDAS_CASO = {}                    # id -> {chat, caso, faltan: {fuente}, halladas: n, revisados: [fuente], ts}
+_ULTIMA_FOTO_PARADA = {}               # fuente -> momento
+
+_FRASES_CONSULTA = (
+    ("pantalla", ("foto de la pantalla", "foto de pantalla", "captura de pantalla", "pantallazo")),
+    ("errores", ("casos con error", "casos fallaron", "casos que fallaron", "que errores", "qué errores")),
+    ("pendientes", ("casos pendientes", "casos por repetir", "casos faltan", "excel de pendientes")),
+    ("excel", ("el excel", "excel de resultados")),
+)
+
+
+def _detectar_consulta(texto: str):
+    """(comando, dato) si el texto (en minúsculas) pide una consulta; None si no."""
+    m = re.match(r"/(errores|caso|pendientes|excel|log|pantalla)(?:@\w+)?(?:\s+(.*))?$", texto, re.S)
+    if m:
+        return m.group(1), (m.group(2) or "").strip()
+    if re.fullmatch(r"\d{4,12}", texto):                         # solo un número: es un caso
+        return "caso", texto
+    if not texto.startswith("/"):
+        for comando, frases in _FRASES_CONSULTA:
+            if _coincide_alguna(texto, frases):
+                return comando, ""
+    return None
+
+
+def _consulta_autorizada(chat_id) -> bool:
+    return _es_admin(chat_id) or CONSULTA_PERMITIDA.get(str(chat_id), 0) > time.time()
+
+
+def _pc_listo(fuente):
+    """(True, '') si ese PC puede contestar ahora, o (False, motivo)."""
+    d = FUENTES_VERSION.get(fuente) or {}
+    t = _version_tupla(d.get("version"))
+    if t is None or t < VERSION_CONSULTAS:
+        necesita = ".".join(str(x) for x in VERSION_CONSULTAS)
+        return False, f"tiene el Extractor {'v' + d['version'] if d.get('version') else 'sin versión conocida'} y hace falta la v{necesita}"
+    if time.time() - d.get("visto", 0) > PC_CONECTADO_SEG:
+        return False, "no está conectado: el Extractor debe estar abierto en ese PC"
+    return True, ""
+
+
+def _iniciar_consulta(chat_id, comando: str, dato: str = ""):
+    if comando == "caso":
+        dato = re.sub(r"\D", "", dato)
+        if not dato:
+            _enviar_mensaje(chat_id, "Escribe el número del caso. Por ejemplo: /caso 499330")
+            return
+    if _consulta_autorizada(chat_id):
+        _elegir_destino_consulta(chat_id, comando, dato)
+        return
+    if not TELEGRAM_CLAVE_ORDENES:
+        _enviar_mensaje(chat_id, "🔒 Esta consulta es solo para los administradores del bot.\n\n"
+                                 f"Tu chat_id es <code>{chat_id}</code>: pídele a un administrador que te agregue.")
+        return
+    espera = _segundos_bloqueado(chat_id)
+    if espera:
+        _enviar_mensaje(chat_id, f"🔒 Demasiados intentos fallidos. Intenta de nuevo en {espera // 60 + 1} min.")
+        return
+    ESPERA_CLAVE[str(chat_id)] = {"consulta": (comando, dato), "ts": time.time()}
+    _enviar_mensaje(chat_id, "🔑 Escribe la <b>contraseña</b> para ver esta información. "
+                             f"Te sirve por {CONSULTA_HORAS:g} horas en este chat, y borro tu mensaje apenas la lea.\n"
+                             "Para cancelar, escribe /cancelar.")
+
+
+def _elegir_destino_consulta(chat_id, comando: str, dato: str):
+    if comando == "caso":
+        _buscar_caso(chat_id, dato)
+        return
+    letra = CONSULTAS[comando]
+    if comando in ("log", "pantalla"):                           # son del PC, no de un lote
+        limite = time.time() - 48 * 3600
+        pcs = [f for f in _pcs_conocidos() if (FUENTES_VERSION.get(f) or {}).get("visto", 0) >= limite]
+        if dato:
+            pcs = [f for f in pcs if dato in f.lower() or dato in _nombre_pc(f).lower() or dato in _id_de(f).lower()]
+        opciones = [(_nombre_pc(f), f"con:{letra}:{_id_pc(f)}") for f in pcs]
+        nada = f"No encontré un PC activo que se llame «{html.escape(dato)}»." if dato else "Ningún PC se ha conectado en los últimos dos días."
+        pregunta = "¿De cuál PC?"
+    else:
+        lotes = _lotes_activos_recientes()
+        if dato:
+            lotes = {c: i for c, i in lotes.items() if any(dato in x.lower() for x in (str(i.get("fuente", "")), _nombre_pc(i.get("fuente")), _id_de(i.get("fuente"))))}
+        opciones = [(f"{_nombre_pc(i.get('fuente'))} · {_etiqueta_lote(i)}", f"con:{letra}:{c}") for c, i in lotes.items()]
+        nada = f"No encontré lotes recientes de «{html.escape(dato)}»." if dato else "No hay lotes de los últimos dos días."
+        pregunta = "¿De cuál lote?"
+    if not opciones:
+        _enviar_mensaje(chat_id, nada)
+    elif len(opciones) == 1:
+        _manejar_callback_consulta(chat_id, opciones[0][1])
+    else:
+        _enviar_mensaje(chat_id, pregunta, botones=opciones)
+
+
+def _manejar_callback_consulta(chat_id, data: str):
+    """Botones «con:<letra>:<lote o PC>[:<opción>]»."""
+    if not _consulta_autorizada(chat_id):
+        _enviar_mensaje(chat_id, "🔒 Se venció el permiso. Escribe el comando otra vez.")
+        return
+    partes = data.split(":")
+    comando = CONSULTA_DE.get(partes[1]) if len(partes) >= 3 else None
+    if not comando or comando == "caso":
+        _enviar_mensaje(chat_id, "No entendí esa opción.")
+        return
+    clave = opcion = ""
+    if comando in ("log", "pantalla"):
+        fuente = next((f for f in _pcs_conocidos() if _id_pc(f) == partes[2]), None)
+        opcion = partes[3] if len(partes) > 3 else ""
+        if fuente is None:
+            _enviar_mensaje(chat_id, "Ese PC ya no está en la lista.")
+            return
+        if comando == "log" and opcion not in ("p", "t"):
+            _enviar_mensaje(chat_id, f"¿Qué registro de <b>{html.escape(_nombre_pc(fuente))}</b> quieres?", botones=[
+                ("📄 El que se ve en la pantalla", f"con:l:{partes[2]}:p"), ("🔬 Técnico, para soporte", f"con:l:{partes[2]}:t")])
+            return
+    else:
+        clave = partes[2]
+        fuente = (LOTES.get(clave) or {}).get("fuente")
+        if not fuente:
+            _enviar_mensaje(chat_id, "Ese lote ya no está en la lista.")
+            return
+    listo, motivo = _pc_listo(fuente)
+    if not listo:
+        _enviar_mensaje(chat_id, f"⚠️ <b>{html.escape(_nombre_pc(fuente))}</b> {motivo}.")
+        return
+    _crear_consulta(chat_id, comando, fuente, clave, {"t": "tecnico", "p": "pantalla"}.get(opcion, ""))
+    _enviar_mensaje(chat_id, f"⏳ Pidiendo {NOMBRE_CONSULTA[comando]} a <b>{html.escape(_nombre_pc(fuente))}</b>. Llega en unos segundos.")
+
+
+def _crear_consulta(chat_id, comando, fuente, clave_lote="", dato="", busqueda=""):
+    orden = {"id": uuid.uuid4().hex[:8], "comando": comando, "fuente": fuente, "clave_lote": clave_lote, "dato": dato,
+             "busqueda": busqueda, "pedido_por": str(chat_id), "ts": time.time(), "estado": "pendiente", "mensaje": ""}
+    with LOCK:
+        ORDENES[orden["id"]] = orden
+        _guardar_ordenes_disco()
+    return orden
+
+
+def _buscar_caso(chat_id, no_caso: str):
+    """El bot no guarda los casos: se le pregunta a todos los PC conectados y cada uno busca en sus lotes."""
+    limite = time.time() - 48 * 3600
+    pcs = [f for f in _pcs_conocidos() if (FUENTES_VERSION.get(f) or {}).get("visto", 0) >= limite]
+    listos, no_listos = [], []
+    for f in pcs:
+        ok, motivo = _pc_listo(f)
+        (listos if ok else no_listos).append((f, motivo))
+    aviso = "".join(f"\n• {html.escape(_nombre_pc(f))} {m}." for f, m in no_listos)
+    if not listos:
+        _enviar_mensaje(chat_id, f"⚠️ Ahora mismo no hay ningún PC que pueda buscar el caso {no_caso}." + aviso)
+        return
+    bid = uuid.uuid4().hex[:8]
+    with LOCK:
+        for viejo in [k for k, b in BUSQUEDAS_CASO.items() if time.time() - b["ts"] > VIGENCIA_ORDEN_SEG]:
+            del BUSQUEDAS_CASO[viejo]
+        BUSQUEDAS_CASO[bid] = {"caso": no_caso, "faltan": {f for f, _ in listos}, "revisados": [], "halladas": 0, "ts": time.time()}
+    _enviar_mensaje(chat_id, f"⏳ Buscando el caso {no_caso} en {', '.join(html.escape(_nombre_pc(f)) for f, _ in listos)}."
+                    + (f"\n\nNo pude preguntar en:{aviso}" if aviso else ""))
+    for f, _ in listos:
+        _crear_consulta(chat_id, "caso", f, dato=no_caso, busqueda=bid)
+
+
+_ICONO_ESTADO = {"COMPLETO": "✅", "INCOMPLETO": "🟡", "SIN DOCUMENTOS": "❌", "ERROR": "❌", "SIN PROCESAR": "⏳"}
+
+
+def _texto_caso(fuente, datos) -> str:
+    lineas = [f"🔎 <b>Caso {html.escape(str(datos.get('caso', '')))}</b> · {html.escape(_nombre_pc(fuente))}"]
+    for e in (datos.get("encontrados") or [])[:3]:
+        v = {k: html.escape(str(e.get(k) or "")) for k in ("empresa", "estado", "factura", "siras", "cedula", "tarjeta", "motivo", "lote_actualizado")}
+        lineas += ["", f"{_ICONO_ESTADO.get(e.get('estado'), '•')} <b>{v['estado']}</b> · {v['empresa']}" + (f" · Factura {v['factura']}" if v["factura"] else "")]
+        if e.get("estado") in ("COMPLETO", "INCOMPLETO"):
+            lineas.append(f"SIRAS: {v['siras'] or '–'} · Cédula: {v['cedula'] or '–'} · Tarjeta: {v['tarjeta'] or '–'}")
+        if v["motivo"]:
+            lineas.append(v["motivo"])
+        lineas.append(f"<i>Lote actualizado: {v['lote_actualizado']}</i>")
+    return "\n".join(lineas)
+
+
+def _texto_errores(fuente, clave_lote, datos) -> str:
+    """Los casos con error agrupados por motivo (cabe en un mensaje de Telegram)."""
+    info = LOTES.get(clave_lote) or {}
+    titulo = f"<b>{html.escape(_nombre_pc(fuente))}</b>" + (f" · {html.escape(_etiqueta_lote(info))}" if info else "")
+    total = int(datos.get("total") or 0)
+    if not total:
+        return f"✅ {titulo}\n\nNingún caso con error hasta ahora."
+    grupos = {}
+    for par in datos.get("casos") or []:
+        grupos.setdefault(str(par[1]), []).append(str(par[0]))
+    texto = f"❌ {titulo}\n\n<b>{total} caso(s) con error</b>"
+    for motivo, casos in sorted(grupos.items(), key=lambda g: -len(g[1])):
+        muestra = ", ".join(casos[:40]) + (f" y {len(casos) - 40} más" if len(casos) > 40 else "")
+        bloque = f"\n\n<b>{html.escape(motivo[:200])}</b> ({len(casos)})\n{html.escape(muestra)}"
+        if len(texto) + len(bloque) > 3700:
+            texto += "\n\nHay más motivos: pide /excel para verlos todos."
+            break
+        texto += bloque
+    return texto + "\n\nPara volver a cargarlos: /pendientes"
+
+
+def _entregar_consulta(orden, datos):
+    """Llegó la respuesta de un PC: se le manda SOLO a quien la pidió. Devuelve True si salió bien."""
+    chat, comando, fuente = orden["pedido_por"], orden["comando"], orden["fuente"]
+    ok, mensaje, info = bool(datos.get("ok")), html.escape(str(datos.get("mensaje") or "")[:500]), datos.get("datos") or {}
+    pc = f"<b>{html.escape(_nombre_pc(fuente))}</b>"
+    if comando == "caso":
+        encontrados = info.get("encontrados") or []
+        with LOCK:
+            b = BUSQUEDAS_CASO.get(orden.get("busqueda"))
+            if b:
+                b["faltan"].discard(fuente); b["revisados"].append(fuente); b["halladas"] += len(encontrados)
+            cerrar = b if b and not b["faltan"] else None
+            if cerrar:
+                BUSQUEDAS_CASO.pop(orden.get("busqueda"), None)
+        if ok and encontrados:
+            _enviar_mensaje(chat, _texto_caso(fuente, info))
+        elif b is None:                                          # el bot se reinició a mitad de la búsqueda
+            _enviar_mensaje(chat, f"El caso {html.escape(orden.get('dato', ''))} no está en los lotes de {pc}.")
+        if cerrar and not cerrar["halladas"]:
+            _enviar_mensaje(chat, f"No encontré el caso {cerrar['caso']} en los lotes guardados de "
+                            + ", ".join(html.escape(_nombre_pc(f)) for f in cerrar["revisados"]) + ".")
+        return ok
+    if not ok:
+        _enviar_mensaje(chat, f"⚠️ {pc}: {mensaje or 'no pudo preparar la respuesta.'}")
+        return False
+    if comando == "errores":
+        _enviar_mensaje(chat, _texto_errores(fuente, orden.get("clave_lote"), info))
+        return True
+    try:
+        contenido = base64.b64decode(datos.get("archivo_b64") or "", validate=True)
+    except Exception:
+        contenido = b""
+    nombre = re.sub(r"[^\w.\-]", "_", str(datos.get("nombre_archivo") or "archivo"))[:80]
+    if comando == "pendientes":
+        repetir = int(info.get("con_error") or 0) + int(info.get("sin_documentos") or 0) + int(info.get("sin_procesar") or 0)
+        if not repetir:
+            _enviar_mensaje(chat, f"✅ {pc}: no hay casos por repetir.")
+            return True
+        pie = (f"📋 Casos por repetir de {pc}\n❌ Con error: {info.get('con_error', 0)} · Sin documentos: {info.get('sin_documentos', 0)}"
+               f" · ⏳ Sin procesar: {info.get('sin_procesar', 0)}\nCárgalo en el Extractor, en «Factura/Caso».")
+    elif comando == "excel":
+        pie = f"📗 Resultados de {pc}: {info.get('casos', 0)} de {info.get('total', 0)} casos" + (" (el lote no ha terminado)" if info.get("parcial") else "")
+    elif comando == "log":
+        pie = f"📄 Registro de {pc}" + (" (solo la parte final, por tamaño)" if info.get("recortado") else "")
+    else:
+        pie = f"🖥 Pantalla de {pc} · {_ahora_colombia().strftime('%H:%M:%S')}"
+    enviado = bool(contenido) and (_enviar_foto(chat, contenido, pie) if comando == "pantalla" else _enviar_documento(chat, nombre, contenido, pie))
+    if not enviado:
+        _enviar_mensaje(chat, f"⚠️ {pc}: el archivo no se pudo entregar. Pídelo otra vez.")
+    return enviado
+
+
+@app.route("/foto-parada", methods=["POST"])
+def recibir_foto_parada():
+    """Un PC manda la foto de su pantalla porque su proceso se detuvo. Solo a los administradores; no se guarda."""
+    datos = request.get_json(silent=True) or {}
+    if not _autorizado(datos):
+        return jsonify({"ok": False, "error": "token inválido"}), 403
+    fuente = str(datos.get("fuente") or "?")
+    try:
+        foto = base64.b64decode(datos.get("archivo_b64") or "", validate=True)
+    except Exception:
+        foto = b""
+    if not foto:
+        return jsonify({"ok": False, "error": "falta la foto"}), 400
+    with LOCK:
+        if time.time() - _ULTIMA_FOTO_PARADA.get(fuente, 0) < MAX_FOTO_PARADA_SEG:
+            return jsonify({"ok": True, "omitida": True})
+        _ULTIMA_FOTO_PARADA[fuente] = time.time()
+    pie = (f"{'⏸' if datos.get('detenido') else '🛑'} <b>{html.escape(_nombre_pc(fuente))}</b> se detuvo · {_ahora_colombia().strftime('%H:%M:%S')}\n"
+           f"{html.escape(str(datos.get('empresa') or ''))} · {html.escape(str(datos.get('servidor') or ''))}\n"
+           f"{html.escape(str(datos.get('motivo') or '')[:300])}")
+    enviadas = [_enviar_foto(a, foto, pie) for a in TELEGRAM_ADMIN_IDS]
+    return jsonify({"ok": any(enviadas)})
+
+
+# ─────────────────────────────────────────────────────────────
+# Conectar un PC desde el propio programa (sin PowerShell ni claves)
+# ─────────────────────────────────────────────────────────────
+# En el Extractor (v1.6.0): botón Telegram -> nombre del PC -> «Conectar». Aquí llega una solicitud y a los administradores
+# un mensaje con «Permitir» / «No permitir». Al permitir, el bot crea una clave SOLO para ese PC y se la entrega al programa.
+#   - El programa es público (se baja de GitHub): por eso nadie queda conectado sin que un administrador lo permita.
+#   - La solicitud la identifica un secreto largo que inventa el programa; sin él no se puede recoger la clave.
+#   - De cada clave solo se guarda su huella (SHA-256). Sirve únicamente con el nombre de ese PC.
+#   - Los PC que usan TELEGRAM_AVISO_TOKEN (variables de Windows) siguen funcionando igual.
+VIGENCIA_SOLICITUD_SEG = 600
+MAX_SOLICITUDES = 5                    # esperando respuesta a la vez
+MAX_SOLICITUDES_HORA = 20
+SOLICITUDES = {}                       # huella del secreto -> {id, nombre, equipo, estado, clave, ts}   (solo memoria)
+_HORAS_SOLICITUD = []                  # momentos de las últimas solicitudes (tope por hora)
+
+
+def _huella(texto) -> str:
+    return hashlib.sha256(str(texto).encode("utf-8")).hexdigest()
+
+
+def _limpiar_solicitudes():
+    """(con LOCK tomado)"""
+    ahora = time.time()
+    for h in [h for h, s in SOLICITUDES.items() if ahora - s["ts"] > VIGENCIA_SOLICITUD_SEG]:
+        del SOLICITUDES[h]
+    _HORAS_SOLICITUD[:] = [t for t in _HORAS_SOLICITUD if ahora - t < 3600]
+
+
+def _error_vincular(mensaje, codigo=400):
+    return jsonify({"ok": False, "error": mensaje}), codigo
+
+
+@app.route("/vincular", methods=["POST"])
+def pedir_vinculo():
+    """La llama el Extractor al pulsar «Conectar». No exige clave: justamente la está pidiendo."""
+    datos = request.get_json(silent=True) or {}
+    secreto = str(datos.get("solicitud") or "")
+    nombre = " ".join(str(datos.get("nombre") or "").split())
+    if not re.fullmatch(r"[0-9a-f]{64}", secreto):
+        return _error_vincular("Solicitud no válida.")
+    if len(nombre) < 2 or len(nombre) > MAX_LARGO_NOMBRE_PC:
+        return _error_vincular(f"Escribe un nombre de máximo {MAX_LARGO_NOMBRE_PC} letras.")
+    if re.search(r"[<>&\x00-\x1f]", nombre):
+        return _error_vincular("El nombre no puede llevar los signos < > &.")
+    if not TELEGRAM_ADMIN_IDS:
+        return _error_vincular("El bot todavía no tiene un administrador que pueda aprobar.", 409)
+    # Mayúsculas aparte, es el mismo nombre: se usa como ya estaba escrito.
+    conocido = next((p for p in _pcs_conocidos() if p.lower() == nombre.lower()), None)
+    nombre = conocido or nombre
+    eid, huella = _datos_equipo(datos)
+    if not eid:
+        return _error_vincular("No se pudo leer el nombre de Windows de este equipo.")
+    id_ajeno = _es_otro_equipo(eid, huella)
+    if id_ajeno and time.time() - EQUIPOS[eid].get("visto", 0) < 600:
+        return _error_vincular(f"Otro equipo ya usa el ID {eid}. Avisa a soporte.", 409)
+    es_el_mismo = str(datos.get("fuente") or "").lower() == nombre.lower() and _autorizado(datos)
+    if conocido and not es_el_mismo and time.time() - (FUENTES_VERSION.get(conocido) or {}).get("visto", 0) < PC_CONECTADO_SEG:
+        return _error_vincular("Ya hay otro PC conectado con ese nombre. Escribe uno distinto.", 409)
+    with LOCK:
+        _limpiar_solicitudes()
+        for h in [h for h, s in SOLICITUDES.items() if s["estado"] == "esperando" and s["nombre"] == nombre]:
+            del SOLICITUDES[h]                                     # repitió la solicitud: vale la última
+        if sum(s["estado"] == "esperando" for s in SOLICITUDES.values()) >= MAX_SOLICITUDES or len(_HORAS_SOLICITUD) >= MAX_SOLICITUDES_HORA:
+            return _error_vincular("Hay muchas solicitudes. Inténtalo en unos minutos.", 429)
+        s = {"id": uuid.uuid4().hex[:8], "nombre": nombre, "equipo": eid, "huella": huella, "estado": "esperando",
+             "clave": "", "ts": time.time()}
+        SOLICITUDES[_huella(secreto)] = s
+        _HORAS_SOLICITUD.append(time.time())
+    t = _version_tupla(datos.get("version"))
+    texto = (f"🖥 <b>Un PC quiere conectarse</b>\n\nID: <b>{html.escape(eid)}</b>\nNombre: <b>{html.escape(nombre)}</b>\n"
+             + (f"Extractor: v{'.'.join(map(str, t))}\n" if t else "")
+             + (f"\n⚠️ El ID {html.escape(eid)} estaba en otro equipo. Permítelo solo si le reinstalaron Windows.\n" if id_ajeno
+                else "\n⚠️ Ya existe un PC con ese nombre. Permítelo solo si es el mismo.\n" if conocido and _id_de(conocido) != eid else "")
+             + f"\nSi no lo esperabas, no lo permitas. Vence en {VIGENCIA_SOLICITUD_SEG // 60} minutos.")
+    for admin in TELEGRAM_ADMIN_IDS:
+        _enviar_mensaje(admin, texto, botones=[("✅ Permitir", f"vin:si:{s['id']}"), ("❌ No permitir", f"vin:no:{s['id']}")])
+    return jsonify({"ok": True, "nombre": nombre, "vence_seg": VIGENCIA_SOLICITUD_SEG})
+
+
+@app.route("/vincular/estado", methods=["POST"])
+def estado_vinculo():
+    """El Extractor pregunta si ya lo aprobaron. Solo quien tiene el secreto de la solicitud recibe la clave."""
+    secreto = str((request.get_json(silent=True) or {}).get("solicitud") or "")
+    with LOCK:
+        _limpiar_solicitudes()
+        s = dict(SOLICITUDES.get(_huella(secreto)) or {})
+    if not s:
+        return jsonify({"ok": True, "estado": "vencida"})
+    r = {"ok": True, "estado": s["estado"], "nombre": s["nombre"]}
+    if s["estado"] == "aprobada":
+        r["clave"] = s["clave"]
+    return jsonify(r)
+
+
+def _manejar_callback_vincular(chat_id, data: str):
+    """Botones «vin:si|no:<id>». Solo administradores."""
+    if not _es_admin(chat_id):
+        _enviar_mensaje(chat_id, "🔒 Solo los administradores del bot pueden permitir un PC.")
+        return
+    _, decision, sid = (data.split(":", 2) + ["", ""])[:3]
+    with LOCK:
+        _limpiar_solicitudes()
+        s = next((x for x in SOLICITUDES.values() if x["id"] == sid), None)
+        estado = s["estado"] if s else "vencida"
+        if estado == "esperando":
+            if decision == "si":
+                s["clave"] = secrets.token_urlsafe(32)
+                CLAVES_PC[s["nombre"]] = {"huella": _huella(s["clave"]), "desde": time.time(), "equipo": s["equipo"], "permitido_por": str(chat_id)}
+                _guardar_claves_pc()
+                s["estado"] = "aprobada"
+            else:
+                s["estado"] = "rechazada"
+    if estado == "vencida":
+        _enviar_mensaje(chat_id, "Esa solicitud ya venció. Pulsa «Conectar» otra vez en ese PC.")
+    elif estado != "esperando":
+        _enviar_mensaje(chat_id, "Esa solicitud ya fue respondida.")
+    elif decision == "si":
+        _registrar_version_fuente(s["nombre"], None)               # ya es conocido: no hace falta el aviso de «PC nuevo»
+        _anotar_equipo(s["equipo"], s["huella"], s["nombre"], reemplazar=True)
+        _enviar_mensaje(chat_id, f"✅ <b>{html.escape(s['equipo'])} · {html.escape(s['nombre'])}</b> quedó conectado.")
+    else:
+        _enviar_mensaje(chat_id, f"❌ No se permitió <b>{html.escape(s['nombre'])}</b>.")
+
+
+# ─────────────────────────────────────────────────────────────
+# Bitácora: qué está pasando en cada PC (tablas en Neon)
+# ─────────────────────────────────────────────────────────────
+# El Extractor manda cada pocos segundos lo que fue anotando (POST /bitacora) y cómo está ahora. El PC no tiene la clave de
+# la base: escribe solo a través del bot. Sin nombres de pacientes, cédulas ni PDF: número de caso, factura, estado y motivo.
+#   extractor.pcs      una fila por equipo (la llave es el ID, no se puede repetir): cómo está ahora
+#   extractor.casos    una fila por caso y lote: el último resultado
+#   extractor.eventos  lo que va pasando (incluye errores y avisos)
+# Las vistas v_pcs, v_casos, v_eventos y v_errores muestran lo mismo en hora de Colombia, para DBeaver.
+BITACORA_DIAS = int(os.environ.get("BITACORA_DIAS", "60"))         # eventos y casos más viejos se borran solos
+MAX_BITACORA_ITEMS = 300
+_BITACORA = {"lista": False, "limpieza": 0.0}
+
+_SQL_BITACORA = f"""
+CREATE TABLE IF NOT EXISTS {ESQUEMA_DB}.pcs (
+  id_equipo text PRIMARY KEY, pc text NOT NULL, estado text NOT NULL DEFAULT '', version text, usuario text, empresa text, servidor text, lote text,
+  total int, ok int, con_error int, casos_en_curso text, ultima_linea text, actualizado timestamptz NOT NULL DEFAULT now());
+CREATE TABLE IF NOT EXISTS {ESQUEMA_DB}.casos (
+  lote text NOT NULL, caso text NOT NULL, id_equipo text NOT NULL, pc text NOT NULL, factura text, empresa text, servidor text, estado text, motivo text,
+  siras text, cedula text, tarjeta text, segundos real, detalle text, intentos int NOT NULL DEFAULT 1, uid text,
+  actualizado timestamptz NOT NULL, PRIMARY KEY (lote, caso, id_equipo));
+CREATE INDEX IF NOT EXISTS casos_por_caso ON {ESQUEMA_DB}.casos (caso);
+CREATE INDEX IF NOT EXISTS casos_por_fecha ON {ESQUEMA_DB}.casos (actualizado);
+CREATE TABLE IF NOT EXISTS {ESQUEMA_DB}.eventos (
+  id bigserial PRIMARY KEY, uid text NOT NULL UNIQUE, id_equipo text NOT NULL, pc text NOT NULL, ts timestamptz NOT NULL, nivel text NOT NULL, tipo text NOT NULL,
+  mensaje text NOT NULL, detalle text, lote text, caso text, usuario text, empresa text, servidor text);
+CREATE INDEX IF NOT EXISTS eventos_por_pc ON {ESQUEMA_DB}.eventos (id_equipo, ts DESC);
+CREATE INDEX IF NOT EXISTS eventos_por_fecha ON {ESQUEMA_DB}.eventos (ts);
+CREATE OR REPLACE VIEW {ESQUEMA_DB}.v_pcs AS SELECT id_equipo, pc,
+  CASE WHEN estado = 'trabajando' AND actualizado < now() - interval '5 minutes' THEN 'sin señal (estaba trabajando)' ELSE estado END AS estado,
+  version, usuario, empresa, servidor, ok, con_error, total, casos_en_curso, ultima_linea, lote,
+  to_char(actualizado AT TIME ZONE 'America/Bogota', 'YYYY-MM-DD HH24:MI:SS') AS ultima_senal FROM {ESQUEMA_DB}.pcs ORDER BY id_equipo;
+CREATE OR REPLACE VIEW {ESQUEMA_DB}.v_casos AS SELECT to_char(actualizado AT TIME ZONE 'America/Bogota', 'YYYY-MM-DD HH24:MI:SS') AS hora,
+  id_equipo, pc, caso, factura, estado, motivo, siras, cedula, tarjeta, segundos, intentos, empresa, servidor, detalle, lote
+  FROM {ESQUEMA_DB}.casos ORDER BY actualizado DESC;
+CREATE OR REPLACE VIEW {ESQUEMA_DB}.v_eventos AS SELECT to_char(ts AT TIME ZONE 'America/Bogota', 'YYYY-MM-DD HH24:MI:SS') AS hora,
+  id_equipo, pc, nivel, tipo, caso, mensaje, detalle, usuario, empresa, servidor, lote FROM {ESQUEMA_DB}.eventos ORDER BY ts DESC, id DESC;
+CREATE OR REPLACE VIEW {ESQUEMA_DB}.v_errores AS SELECT to_char(ts AT TIME ZONE 'America/Bogota', 'YYYY-MM-DD HH24:MI:SS') AS hora,
+  id_equipo, pc, caso, mensaje, detalle, empresa, servidor, lote FROM {ESQUEMA_DB}.eventos WHERE nivel = 'error' ORDER BY ts DESC, id DESC;
+"""
+
+
+def _txt_db(valor, largo=200):
+    return str(valor if valor is not None else "").replace("\x00", "").encode("utf-8", "replace").decode("utf-8")[:largo]
+
+
+def _num_db(valor, tipo=int):
+    try:
+        return tipo(valor)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _momento_db(valor):
+    """Hora que anotó el PC. Si su reloj está muy corrido (o el dato no sirve), la de aquí."""
+    ahora = time.time()
+    t = _num_db(valor, float)
+    return t if t is not None and ahora - 90 * 86400 < t < ahora + 300 else ahora
+
+
+def _guardar_bitacora(eid, fuente, version, items, ahora_pc):
+    """Escribe todo en UNA conexión que se abre y se cierra (el modo ahorro no admite conexiones abiertas)."""
+    from psycopg2.extras import execute_values
+    casos, eventos = {}, []
+    for x in items:
+        uid = _txt_db(x.get("uid"), 64)
+        if not uid:
+            continue
+        ts = _momento_db(x.get("ts"))
+        if x.get("tipo") == "caso":
+            k = (_txt_db(x.get("lote"), 40), _txt_db(x.get("caso"), 30))
+            if k[1]:
+                casos.pop(k, None)                                  # dos resultados del mismo caso: vale el último
+                casos[k] = (*k, eid, fuente, _txt_db(x.get("factura"), 60), _txt_db(x.get("empresa"), 40), _txt_db(x.get("servidor"), 80),
+                            _txt_db(x.get("estado"), 40), _txt_db(x.get("motivo"), 600), _txt_db(x.get("siras"), 20), _txt_db(x.get("cedula"), 20),
+                            _txt_db(x.get("tarjeta"), 20), _num_db(x.get("segundos"), float), _txt_db(x.get("detalle"), 600), uid, ts)
+        else:
+            eventos.append((uid, eid, fuente, ts, _txt_db(x.get("nivel") or "info", 10), _txt_db(x.get("tipo") or "aviso", 30), _txt_db(x.get("mensaje"), 1000),
+                            _txt_db(x.get("detalle"), 3000), _txt_db(x.get("lote"), 40), _txt_db(x.get("caso"), 30), _txt_db(x.get("usuario"), 80),
+                            _txt_db(x.get("empresa"), 40), _txt_db(x.get("servidor"), 80)))
+    con = _db_conectar()
+    try:
+        with con, con.cursor() as cur:
+            if not _BITACORA["lista"]:
+                cur.execute(_SQL_BITACORA)
+            if eventos:
+                execute_values(cur, f"INSERT INTO {ESQUEMA_DB}.eventos (uid, id_equipo, pc, ts, nivel, tipo, mensaje, detalle, lote, caso, usuario, empresa, servidor) "
+                                    "VALUES %s ON CONFLICT (uid) DO NOTHING", eventos, template="(%s,%s,%s,to_timestamp(%s),%s,%s,%s,%s,%s,%s,%s,%s,%s)")
+            if casos:
+                execute_values(cur, f"INSERT INTO {ESQUEMA_DB}.casos AS c (lote, caso, id_equipo, pc, factura, empresa, servidor, estado, motivo, siras, cedula, tarjeta, "
+                                    "segundos, detalle, uid, actualizado) VALUES %s ON CONFLICT (lote, caso, id_equipo) DO UPDATE SET pc = EXCLUDED.pc, factura = EXCLUDED.factura, "
+                                    "empresa = EXCLUDED.empresa, servidor = EXCLUDED.servidor, estado = EXCLUDED.estado, motivo = EXCLUDED.motivo, "
+                                    "siras = EXCLUDED.siras, cedula = EXCLUDED.cedula, tarjeta = EXCLUDED.tarjeta, segundos = EXCLUDED.segundos, "
+                                    "detalle = EXCLUDED.detalle, uid = EXCLUDED.uid, actualizado = EXCLUDED.actualizado, intentos = c.intentos + 1 "
+                                    "WHERE c.uid IS DISTINCT FROM EXCLUDED.uid AND c.actualizado <= EXCLUDED.actualizado",
+                               list(casos.values()), template="(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,to_timestamp(%s))")
+            if ahora_pc:
+                a = ahora_pc
+                cur.execute(f"INSERT INTO {ESQUEMA_DB}.pcs (id_equipo, pc, estado, version, usuario, empresa, servidor, lote, total, ok, con_error, casos_en_curso, "
+                            "ultima_linea, actualizado) VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,now()) ON CONFLICT (id_equipo) DO UPDATE SET "
+                            "pc = EXCLUDED.pc, estado = EXCLUDED.estado, version = EXCLUDED.version, usuario = EXCLUDED.usuario, empresa = EXCLUDED.empresa, "
+                            "servidor = EXCLUDED.servidor, lote = EXCLUDED.lote, total = EXCLUDED.total, ok = EXCLUDED.ok, con_error = EXCLUDED.con_error, "
+                            "casos_en_curso = EXCLUDED.casos_en_curso, ultima_linea = EXCLUDED.ultima_linea, actualizado = now()",
+                            (eid, fuente, _txt_db(a.get("estado"), 60), _txt_db(version, 20), _txt_db(a.get("usuario"), 80), _txt_db(a.get("empresa"), 40),
+                             _txt_db(a.get("servidor"), 80), _txt_db(a.get("lote"), 40), _num_db(a.get("total")), _num_db(a.get("ok")), _num_db(a.get("con_error")),
+                             _txt_db(a.get("casos_en_curso"), 200), _txt_db(a.get("ultima_linea"), 500)))
+            limpiar = time.time() - _BITACORA["limpieza"] > 86400
+            if limpiar:
+                cur.execute(f"DELETE FROM {ESQUEMA_DB}.eventos WHERE ts < now() - make_interval(days => %s)", (BITACORA_DIAS,))
+                cur.execute(f"DELETE FROM {ESQUEMA_DB}.casos WHERE actualizado < now() - make_interval(days => %s)", (BITACORA_DIAS,))
+    finally:
+        con.close()
+    _BITACORA["lista"] = True
+    if limpiar:
+        _BITACORA["limpieza"] = time.time()
+
+
+def _avisar_id_repetido(eid, huella, fuente):
+    """A los administradores, una vez al día por equipo. Lo del segundo equipo NO se mezcla con lo del primero."""
+    with LOCK:
+        if time.time() - _AVISO_ID_REPETIDO.get((eid, huella), 0) < 86400:
+            return
+        _AVISO_ID_REPETIDO[(eid, huella)] = time.time()
+        dueno = (EQUIPOS.get(eid) or {}).get("pc", "?")
+    for admin in TELEGRAM_ADMIN_IDS:
+        _enviar_mensaje(admin, f"⚠️ <b>Dos equipos con el mismo ID: {html.escape(eid)}</b>\n\nYa lo usa <b>{html.escape(dueno)}</b> y ahora también "
+                               f"<b>{html.escape(fuente)}</b>.\n\n• Si son dos equipos: cambia el nombre de Windows del segundo.\n"
+                               "• Si es el mismo y le reinstalaron Windows: en ese PC, avioncito → Cambiar nombre → Conectar, y permítelo aquí.")
+
+
+@app.route("/bitacora", methods=["POST"])
+def recibir_bitacora():
+    """Lo que fue pasando en un PC. Si la base falla responde 503: el PC lo conserva y lo vuelve a mandar."""
+    datos = request.get_json(silent=True) or {}
+    if not _autorizado(datos):
+        return jsonify({"ok": False, "error": "token inválido"}), 403
+    fuente = _txt_db(datos.get("fuente"), 80).strip()
+    items = [x for x in (datos.get("items") or []) if isinstance(x, dict)][:MAX_BITACORA_ITEMS]
+    if not fuente:
+        return jsonify({"ok": False, "error": "falta el nombre del PC"}), 400
+    eid, huella = _datos_equipo(datos)
+    if not eid:
+        return jsonify({"ok": False, "error": "falta el ID del equipo"}), 400
+    if not _anotar_equipo(eid, huella, fuente):
+        _avisar_id_repetido(eid, huella, fuente)
+        return jsonify({"ok": False, "error": f"otro equipo ya usa el ID {eid}"}), 409
+    if not DATABASE_URL:
+        return jsonify({"ok": True, "guardado": False})
+    try:
+        _guardar_bitacora(eid, fuente, datos.get("version"), items, datos.get("ahora") if isinstance(datos.get("ahora"), dict) else None)
+    except Exception as e:
+        print(f"[bitacora] no se pudo guardar lo de «{fuente}»: {type(e).__name__}: {str(e)[:200]}", flush=True)
+        return jsonify({"ok": False, "error": "base de datos no disponible"}), 503
+    return jsonify({"ok": True, "guardado": True})
 
 
 @app.route("/comandos", methods=["POST"])
 def entregar_comandos():
     """Lo llama el EXTRACTOR cada pocos segundos: devuelve las órdenes pendientes de SU fuente."""
     datos = request.get_json(silent=True) or {}
-    if TELEGRAM_AVISO_TOKEN and datos.get("token") != TELEGRAM_AVISO_TOKEN:
+    if not _autorizado(datos):
         return jsonify({"ok": False, "error": "token inválido"}), 403
     fuente = datos.get("fuente", "")
     _registrar_y_avisar_pc(fuente, datos.get("version"))
-    _disparar_revision_version()
     ahora = time.time()
     entregar = []
     with LOCK:
@@ -2010,7 +2893,7 @@ def entregar_comandos():
                 continue
             if o["fuente"] == fuente:
                 o["estado"] = "entregada"
-                entregar.append({k: o[k] for k in ("id", "comando", "clave_lote")})
+                entregar.append({k: o[k] for k in ("id", "comando", "clave_lote", "dato") if k in o})
         if entregar:
             _guardar_ordenes_disco()
     return jsonify({"ok": True, "comandos": entregar})
@@ -2020,19 +2903,26 @@ def entregar_comandos():
 def resultado_comando():
     """El Extractor reporta qué pasó con una orden; se le avisa a quien la pidió (y a los demás admins)."""
     datos = request.get_json(silent=True) or {}
-    if TELEGRAM_AVISO_TOKEN and datos.get("token") != TELEGRAM_AVISO_TOKEN:
+    if not _autorizado(datos):
         return jsonify({"ok": False, "error": "token inválido"}), 403
     with LOCK:
         o = ORDENES.get(datos.get("id", ""))
         if not o:
             return jsonify({"ok": False, "error": "orden desconocida"}), 404
+        if datos.get("fuente") and datos["fuente"] != o["fuente"]:
+            return jsonify({"ok": False, "error": "esa orden es de otro PC"}), 403
+        if o["comando"] in CONSULTAS and o["estado"] in ("ejecutada", "fallida"):
+            return jsonify({"ok": True, "repetida": True})       # el PC reintentó: ya se entregó
         ok = bool(datos.get("ok"))
         o["estado"] = "ejecutada" if ok else "fallida"
         o["mensaje"] = str(datos.get("mensaje", ""))[:500]
         copia = dict(o)
         _guardar_ordenes_disco()
+    if copia["comando"] in CONSULTAS:
+        _entregar_consulta(copia, datos)
+        return jsonify({"ok": True})
     icono = "✅" if ok else "❌"
-    texto = (f"{icono} <b>{NOMBRE_ORDEN.get(copia['comando'], copia['comando'])}</b> — {copia['fuente']}\n"
+    texto = (f"{icono} <b>{NOMBRE_ORDEN.get(copia['comando'], copia['comando'])}</b> — {_nombre_pc(copia['fuente'])}\n"
              f"{copia['mensaje']}")
     destinos = {copia["pedido_por"]} | set(TELEGRAM_ADMIN_IDS)
     for d in destinos:

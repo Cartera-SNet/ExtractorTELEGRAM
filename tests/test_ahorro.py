@@ -26,7 +26,7 @@ class TestModoAhorro(unittest.TestCase):
     def test_los_hilos_solo_nacen_de_un_aviso_o_consulta(self):
         codigo = (BASE / "app.py").read_text(encoding="utf-8")
         nombres = set(re.findall(r'name="([a-z\-]+)"', "\n".join(l for l in codigo.splitlines() if "threading.Thread(" in l)))
-        self.assertEqual(nombres, {"aviso-pc-nuevo", "revision-version", "guardado-db"})
+        self.assertEqual(nombres, {"aviso-pc-nuevo", "guardado-db"})
 
 
 if __name__ == "__main__":
