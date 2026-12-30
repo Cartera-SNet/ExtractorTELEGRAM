@@ -20,6 +20,7 @@ Qué hace:
   4. Cuando le llega un aviso de "terminado", manda un mensaje
      AUTOMÁTICO sin que preguntes -- incluye un resumen y avisa fuerte
      si hubo muchos errores.
+     
 
 Variables de entorno necesarias (se configuran en Railway):
   TELEGRAM_BOT_TOKEN   -- el token que te dio BotFather
