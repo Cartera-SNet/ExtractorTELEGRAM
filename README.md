@@ -15,6 +15,8 @@ A **todos** los registrados les llegan, sin preguntar:
 - 🗑 Progreso borrado  
 - ⏱ Posible lote atascado  
 
+
+
 `/estado` sigue disponible para consultar en cualquier momento.
 
 ## 1. Desplegar en Railway
