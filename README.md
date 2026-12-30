@@ -346,6 +346,7 @@ python -m unittest discover -s tests -v
 - **Permiso:** `TELEGRAM_ADMIN_IDS`, o la contraseña `TELEGRAM_CLAVE_ORDENES`, que vale `CONSULTA_HORAS` horas por chat (variable opcional, por defecto 12). Si el bot se reinicia, se pide otra vez. Ese permiso **no** sirve para dar órdenes.
 - **`/caso`:** el bot no guarda los casos. Pregunta a cada PC conectado y junta las respuestas.
 - **`POST /foto-parada`:** la llama el Extractor. Va solo a `TELEGRAM_ADMIN_IDS`, máximo una por minuto por PC.
+- **`PC_PRIVADO`** (variable opcional, solo para PC que aún no tienen clave; ver sección 17): nombre o ID del PC cuya pantalla solo ve el dueño (`TELEGRAM_CHAT_ID`). Varios, separados por coma: `PC VICTOR,SNET000`. Aplica a `/pantalla` y a la foto al detenerse; las demás consultas y órdenes no cambian. Si falta `TELEGRAM_CHAT_ID`, no la ve nadie. Conviene poner también el ID: no cambia si al PC le ponen otro nombre.
 - **Conectado:** un PC cuenta como conectado si preguntó por órdenes en los últimos 90 segundos.
 - La contraseña escrita en el chat ya no aparece en el registro de Railway.
 - Pruebas: `tests/test_consultas.py`.
@@ -392,5 +393,18 @@ SELECT * FROM extractor.v_casos WHERE caso = '499330';
 - Un PC apagado de golpe **sin** lote sigue viéndose «abierto»: mira `ultima_senal`.
 - Pruebas: `tests/test_vincular_y_bitacora.py` (con `TEST_DATABASE_URL` prueba contra una base real).
 
-**Publicar:** copia estos archivos sobre la carpeta del repositorio y corre `git add -A`, `git commit -m "Bot v10: conectar PC, bitacora y version"`, `git push`.
-Después abre una vez `/configurar-webhook` en la dirección del bot, para que los comandos nuevos salgan en el menú de Telegram.
+## 17. Clave de la pantalla por equipo (v10)
+El Extractor v1.6.1 crea la clave (`POST /clave-pantalla`) y pregunta si ya hay (`POST /clave-pantalla/estado`). `/pantalla` la pide a todos, también a los administradores, después del permiso general.
+
+- **Va con el ID del equipo**, no con el nombre. Solo la cambia ese equipo: deben coincidir ID y huella (si no, 409).
+- **Dónde queda:** `claves_pantalla` (Neon): claves, permisos (12 h, `CONSULTA_HORAS`) e intentos fallidos. Sobrevive a los reinicios del bot.
+- **Cómo se guarda:** scrypt con sal y un secreto que sale de `TELEGRAM_BOT_TOKEN`. Son solo 10.000 combinaciones: sin ese secreto, la base sola no alcanza para adivinarla. Si cambias el token del bot, cada PC debe crear su clave otra vez (el programa la pide solo).
+- **Intentos:** 3 fallos, 15 min (`BLOQUEO_CLAVE_SEG`); 9 fallos, 24 h. Por chat y equipo.
+- **Si al arrancar no se pudo leer la base**, no se muestra ninguna pantalla hasta poder leerla.
+- Al cambiar la clave se quitan los permisos dados y se avisa a los administradores.
+- `/foto-parada` de un PC con clave: aviso sin foto, con botón para pedirla.
+- **Quitarle la clave a un PC:** borra su entrada en `claves_pantalla` y reinicia el bot.
+- Pruebas: `tests/test_clave_pantalla.py`.
+
+**Publicar:** copia estos archivos sobre la carpeta del repositorio y corre `git add -A`, `git commit -m "Bot v10: clave de pantalla por PC"`, `git push`.
+Si es la primera vez que publicas una versión con comandos nuevos, abre una vez `/configurar-webhook` en la dirección del bot, para que los comandos nuevos salgan en el menú de Telegram.

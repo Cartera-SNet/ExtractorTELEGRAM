@@ -19,7 +19,7 @@ Un bot de Telegram que te avisa cómo van los lotes del Extractor en cada PC. Ta
 | Un Excel con los casos por repetir | `/pendientes` |
 | El Excel de resultados | `/excel` |
 | El registro de un PC | `/log` |
-| Ver la pantalla de un PC | `/pantalla` |
+| Ver la pantalla de un PC | `/pantalla` (pide la clave de ese PC) |
 | Saber qué versión tiene cada PC y cuáles faltan por actualizar | `/version` |
 | Quitar de la lista un lote terminado | `/eliminar` (pide confirmar) |
 | Cambiar el nombre con que se ve un PC | `/renombrar` (solo administradores) |
@@ -46,15 +46,21 @@ Si no esperabas la solicitud, toca **❌ No permitir**. Vence sola en 10 minutos
 - **`/pendientes`** se vuelve a cargar tal cual en el Extractor, en «Factura/Caso».
 - **`/log`** tiene dos opciones: el que se ve en la pantalla y el técnico, para soporte.
 - **`/pantalla`** muestra todo lo que esté abierto en ese PC. Puede traer datos de pacientes: no la reenvíes.
+- **Clave de la pantalla:** cada PC tiene la suya, de 4 números, y la crea en el Extractor (v1.6.1 o más nuevo). El bot se la pide a todos, también a los administradores. La escribes una vez y te sirve 12 horas para ese PC. El bot borra tu mensaje.
+- Con 3 claves incorrectas hay que esperar 15 minutos; con 9, un día.
+- **¿Se olvidó la clave?** Se crea otra en ese mismo PC: avioncito → **Cambiar clave**. Desde Telegram no se puede. A los administradores les llega un aviso cuando cambia.
+- Un PC que todavía no tiene clave se puede ver como antes, solo con el permiso del bot.
 - La respuesta le llega solo a quien la pidió. El bot no guarda los archivos ni las fotos.
 
 ## Avisos que llegan solos
-**Foto al detenerse:** si un proceso se detiene por un error o porque alguien lo paró, llega una foto de la pantalla de ese PC, solo a los administradores. Se apaga en cada PC: *Opciones avanzadas* → «Foto a Telegram si se detiene».
+**Foto al detenerse:** si un proceso se detiene por un error o porque alguien lo paró, llega una foto de la pantalla de ese PC, solo a los administradores. Si ese PC tiene clave, llega el aviso sin la foto, con un botón para pedirla. Se apaga en cada PC: *Opciones avanzadas* → «Foto a Telegram si se detiene».
+
+**PC privado (solo para un PC que aún no tiene clave):** la pantalla se puede reservar para el dueño del bot. Cuando el PC crea su clave, esto deja de usarse. A los demás no les sale en `/pantalla` y la foto al detenerse le llega solo al dueño. Se configura en Railway: `PC_PRIVADO` = nombre o ID del PC (por ejemplo `PC VICTOR`). El dueño es el número que está en `TELEGRAM_CHAT_ID`.
 
 Lote iniciado, lote terminado o detenido, progreso borrado, sesión renovada o en pausa, posible lote atascado y PC nuevo.
 
 ## Qué guarda
-Los lotes, el historial, los PC, las órdenes y quiénes reciben avisos. Todo queda en Neon, en el esquema `extractor`. No guarda claves: de cada PC solo queda una huella para reconocerlo.
+Los lotes, el historial, los PC, las órdenes y quiénes reciben avisos. Todo queda en Neon, en el esquema `extractor`. No guarda claves que se puedan leer: de cada una solo queda una huella.
 
 ## Problemas frecuentes
 | Pasa esto | Haz esto |
@@ -65,6 +71,9 @@ Los lotes, el historial, los PC, las órdenes y quiénes reciben avisos. Todo qu
 | Una orden no se cumplió | El Extractor de ese PC debe estar abierto y con la sesión iniciada. |
 
 ## Novedades de la v10
+- Cada PC tiene su propia clave de 4 números para ver su pantalla.
+- Si un PC con clave se detiene, llega el aviso sin la foto.
+- PC privado: la pantalla de un PC sin clave la ve solo el dueño del bot.
 - Conectar un PC nuevo con un toque, desde el programa.
 - La base de datos guarda cómo va cada PC, cada caso, los errores y lo que pasa (60 días). Sin nombres de pacientes.
 - `/version`: la última versión publicada del Extractor y la que tiene cada PC, separados en «Faltan por actualizar» y «Al día». Si a un PC que falta le está corriendo un lote, lo dice.

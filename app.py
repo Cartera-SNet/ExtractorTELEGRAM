@@ -20,7 +20,6 @@ Qué hace:
   4. Cuando le llega un aviso de "terminado", manda un mensaje
      AUTOMÁTICO sin que preguntes -- incluye un resumen y avisa fuerte
      si hubo muchos errores.
-     
 
 Variables de entorno necesarias (se configuran en Railway):
   TELEGRAM_BOT_TOKEN   -- el token que te dio BotFather
@@ -82,6 +81,15 @@ DIAS_PC_ACTIVO = 14   # un PC que no reporta hace más de esto deja de contarse 
 TELEGRAM_ADMIN_IDS = {x.strip() for x in os.environ.get("TELEGRAM_ADMIN_IDS", "").split(",") if x.strip()}
 if not TELEGRAM_ADMIN_IDS and TELEGRAM_CHAT_ID:
     TELEGRAM_ADMIN_IDS = {str(TELEGRAM_CHAT_ID).strip()}
+# Para un PC que todavía NO tiene su clave (v10): su pantalla solo la ve el dueño (TELEGRAM_CHAT_ID). Con clave, manda la clave. Acepta el nombre del PC o su ID; varios, separados por coma.
+def _nombre_simple(texto) -> str:
+    """«pc-victor», «PC_Victor» y «PC VICTOR» son el mismo."""
+    return " ".join(re.split(r"[\s_-]+", str(texto or "").strip().upper())).strip()
+
+
+PC_PRIVADO = {_nombre_simple(x) for x in os.environ.get("PC_PRIVADO", "").split(",") if _nombre_simple(x)}
+if PC_PRIVADO and not str(TELEGRAM_CHAT_ID or "").strip():
+    print("[arranque] AVISO: PC_PRIVADO está puesta pero falta TELEGRAM_CHAT_ID: nadie podrá ver la pantalla de ese PC.", flush=True)
 # Contraseña general para las órdenes: cualquier persona que escriba al bot puede pedir una orden
 # si sabe esta clave (no hace falta estar en TELEGRAM_ADMIN_IDS). Se define SOLO en Railway
 # (nunca va en el código). Quienes estén en TELEGRAM_ADMIN_IDS NO necesitan escribirla.
@@ -181,6 +189,7 @@ ARCHIVO_VERSIONES = DIR_DATOS / "versiones_extractor.json"
 ARCHIVO_NOMBRES_PC = DIR_DATOS / "nombres_pc.json"
 ARCHIVO_CLAVES_PC = DIR_DATOS / "claves_pc.json"
 ARCHIVO_EQUIPOS = DIR_DATOS / "equipos.json"
+ARCHIVO_PANTALLA = DIR_DATOS / "claves_pantalla.json"
 print(f"[arranque] archivos de estado en: {DIR_DATOS} ({'disco que se conserva' if DATOS_PERSISTENTES else 'se pierden al subir un zip'})", flush=True)
 # (más abajo: con DATABASE_URL también se guarda en la base de datos y se lee de ahí; ver «Base de datos»)
 
@@ -652,6 +661,7 @@ def _elegir_pc_para_renombrar(chat_id, id_pc):
     if not fuente:
         _enviar_mensaje(chat_id, "Ese PC ya no está en la lista. Escribe /renombrar para ver la lista de nuevo.")
         return
+    ESPERA_PANTALLA.pop(str(chat_id), None)
     ESPERA_NOMBRE[str(chat_id)] = {"fuente": fuente, "ts": time.time()}
     actual = html.escape(_nombre_pc(fuente))
     texto = (f"✏️ Vas a cambiar el nombre de <b>{actual}</b>.\n\n"
@@ -1751,7 +1761,7 @@ def webhook_telegram():
     chat_id = mensaje.get("chat", {}).get("id")
     texto = (mensaje.get("text") or "").strip().lower()
     # Si se le pidió la contraseña, lo que escribió puede ser la contraseña: no se anota en el registro de Railway.
-    print(f"[webhook] mensaje recibido de {chat_id}: {'(contraseña, no se anota)' if _tiene_clave_pendiente(chat_id) else repr(texto[:50])}", flush=True)
+    print(f"[webhook] mensaje recibido de {chat_id}: {'(contraseña, no se anota)' if _tiene_clave_pendiente(chat_id) or str(chat_id) in ESPERA_PANTALLA else repr(texto[:50])}", flush=True)
 
     if not chat_id:
         # Update sin chat identificable (raro, pero no debe tronar) --
@@ -1791,6 +1801,18 @@ def webhook_telegram():
                 return jsonify({"ok": True})
         else:
             _procesar_intento_clave(chat_id, (mensaje.get("text") or "").strip(), mensaje.get("message_id"))
+            return jsonify({"ok": True})
+
+    if str(chat_id) in ESPERA_PANTALLA and not re.fullmatch(r"[0-9]{4}", texto) and time.time() - ESPERA_PANTALLA[str(chat_id)]["ts"] > VIGENCIA_CLAVE_SEG:
+        ESPERA_PANTALLA.pop(str(chat_id), None)        # la foto se quedó sin clave hace rato y esto es otra cosa: se atiende normal
+    if str(chat_id) in ESPERA_PANTALLA:
+        if texto.startswith("/"):                      # escribió otro comando: se abandona la foto
+            ESPERA_PANTALLA.pop(str(chat_id), None)
+            if texto.startswith("/cancelar"):
+                _enviar_mensaje(chat_id, "De acuerdo, cancelado.")
+                return jsonify({"ok": True})
+        else:
+            _recibir_clave_pantalla(chat_id, texto, mensaje.get("message_id"))
             return jsonify({"ok": True})
 
     if re.fullmatch(r"/versi[oó]n(@\w+)?", texto):      # solo con el comando: nunca sale por su cuenta
@@ -1837,7 +1859,7 @@ def webhook_telegram():
             "• /pendientes — Excel con los casos por repetir, listo para volver a cargar.\n"
             "• /excel — Excel de resultados.\n"
             "• /log — el registro de un PC.\n"
-            "• /pantalla — foto de lo que muestra un PC.\n\n"
+            "• /pantalla — foto de lo que muestra un PC. Si ese PC tiene clave, te la pido.\n\n"
             "<b>Órdenes (piden contraseña)</b>:\n"
             "• /detener — detiene un lote en proceso.\n"
             "• /reanudar — retoma un lote detenido donde quedó.\n"
@@ -2131,6 +2153,7 @@ def _pedir_clave(chat_id, comando: str, clave_lote: str):
     if espera:
         _enviar_mensaje(chat_id, f"🔒 Demasiados intentos fallidos. Intenta de nuevo en {espera // 60 + 1} min.")
         return
+    ESPERA_PANTALLA.pop(str(chat_id), None)
     ESPERA_CLAVE[str(chat_id)] = {"comando": comando, "clave_lote": clave_lote, "ts": time.time()}
     _enviar_mensaje(
         chat_id,
@@ -2347,6 +2370,18 @@ def _detectar_consulta(texto: str):
     return None
 
 
+def _es_pc_privado(fuente) -> bool:
+    return bool(PC_PRIVADO) and any(_nombre_simple(x) in PC_PRIVADO for x in (fuente, _nombre_pc(fuente), _id_de(fuente)) if x)
+
+
+def _puede_ver_pantalla(chat_id, fuente) -> bool:
+    """Con clave propia, la puede pedir quien la sepa. Sin clave: la de un PC privado (PC_PRIVADO) solo la ve el dueño."""
+    if _equipo_con_clave(fuente):
+        return True
+    dueno = str(TELEGRAM_CHAT_ID or "").strip()
+    return not _es_pc_privado(fuente) or (bool(dueno) and str(chat_id) == dueno)
+
+
 def _consulta_autorizada(chat_id) -> bool:
     return _es_admin(chat_id) or CONSULTA_PERMITIDA.get(str(chat_id), 0) > time.time()
 
@@ -2396,6 +2431,12 @@ def _elegir_destino_consulta(chat_id, comando: str, dato: str):
         pcs = [f for f in _pcs_conocidos() if (FUENTES_VERSION.get(f) or {}).get("visto", 0) >= limite]
         if dato:
             pcs = [f for f in pcs if dato in f.lower() or dato in _nombre_pc(f).lower() or dato in _id_de(f).lower()]
+        if comando == "pantalla":
+            visibles = [f for f in pcs if _puede_ver_pantalla(chat_id, f)]
+            if dato and pcs and not visibles:
+                _enviar_mensaje(chat_id, "🔒 Ese PC es privado.")
+                return
+            pcs = visibles
         opciones = [(_nombre_pc(f), f"con:{letra}:{_id_pc(f)}") for f in pcs]
         nada = f"No encontré un PC activo que se llame «{html.escape(dato)}»." if dato else "Ningún PC se ha conectado en los últimos dos días."
         pregunta = "¿De cuál PC?"
@@ -2431,6 +2472,17 @@ def _manejar_callback_consulta(chat_id, data: str):
         if fuente is None:
             _enviar_mensaje(chat_id, "Ese PC ya no está en la lista.")
             return
+        if comando == "pantalla" and not _puede_ver_pantalla(chat_id, fuente):
+            _enviar_mensaje(chat_id, "🔒 Ese PC es privado.")
+            return
+        if comando == "pantalla":
+            if not _pantalla_lista():
+                _enviar_mensaje(chat_id, "⚠️ No pude revisar la clave de ese PC. Inténtalo en un minuto.")
+                return
+            eid = _equipo_con_clave(fuente)
+            if eid and _pc_listo(fuente)[0] and PANTALLA["permisos"].get(f"{chat_id}|{eid}", 0) < time.time():
+                _pedir_clave_pantalla(chat_id, fuente, eid)
+                return
         if comando == "log" and opcion not in ("p", "t"):
             _enviar_mensaje(chat_id, f"¿Qué registro de <b>{html.escape(_nombre_pc(fuente))}</b> quieres?", botones=[
                 ("📄 El que se ve en la pantalla", f"con:l:{partes[2]}:p"), ("🔬 Técnico, para soporte", f"con:l:{partes[2]}:t")])
@@ -2570,9 +2622,221 @@ def _entregar_consulta(orden, datos):
     return enviado
 
 
+# ── Clave de la pantalla (v10): cada PC crea la suya, de 4 números, en el Extractor (v1.6.1 o más nuevo) ──
+# Para pedir la foto de un PC con clave hay que escribirla, también los administradores. Va con el ID del equipo, así que
+# cambiarle el nombre al PC no la quita. Se cambia solo desde ese mismo PC.
+# 4 números se adivinan probando: por eso la huella lleva además un secreto que NO está en la base (el token del bot) y los
+# intentos fallidos se bloquean y se guardan (reiniciar el bot no los borra).
+MAX_INTENTOS_PANTALLA = 3              # cada tantos fallos, 15 min de espera
+MAX_FALLOS_PANTALLA_DIA = 9            # al llegar aquí, un día entero
+PANTALLA = {"claves": {}, "permisos": {}, "fallos": {}}   # ID -> clave | «chat|ID» -> hasta | «chat|ID» -> {n, hasta}
+ESPERA_PANTALLA = {}                   # chat_id -> {fuente, equipo, ts}
+_PANTALLA_REINTENTO = {"ts": 0.0}
+
+
+def _poner_pantalla(datos):
+    for k in PANTALLA:
+        PANTALLA[k].clear()
+        PANTALLA[k].update((datos or {}).get(k) or {})
+
+
+def _cargar_pantalla():
+    try:
+        _poner_pantalla(_leer_guardado(ARCHIVO_PANTALLA))
+    except Exception as e:
+        print(f"[arranque] no se pudo leer claves_pantalla.json: {e}", flush=True)
+
+
+def _guardar_pantalla():
+    """(con LOCK tomado)"""
+    ahora = time.time()
+    for k in [k for k, h in PANTALLA["permisos"].items() if h < ahora]:
+        del PANTALLA["permisos"][k]
+    for k in [k for k, f in PANTALLA["fallos"].items() if ahora - max(f.get("hasta", 0), f.get("ts", 0)) > 86400]:
+        del PANTALLA["fallos"][k]
+    try:
+        _escribir_json(ARCHIVO_PANTALLA, PANTALLA)
+    except Exception as e:
+        print(f"[estado] no se pudo guardar claves_pantalla.json: {e}", flush=True)
+
+
+def _pantalla_lista() -> bool:
+    """False si al arrancar no se pudieron leer las claves: mientras tanto no se muestra ninguna pantalla (podría tener clave)."""
+    clave = ARCHIVO_PANTALLA.stem
+    if clave not in _DB_SIN_CARGAR:
+        return True
+    if time.time() - _PANTALLA_REINTENTO["ts"] < 20:
+        return False
+    _PANTALLA_REINTENTO["ts"] = time.time()
+    estado, valor = _db_cargar(clave)
+    if estado == "error":
+        return False
+    with LOCK:
+        _poner_pantalla(valor)
+        _DB_SIN_CARGAR.discard(clave)
+    return True
+
+
+def _secreto_pantalla() -> bytes:
+    return hashlib.sha256(("clave-pantalla:" + (TELEGRAM_BOT_TOKEN or "")).encode("utf-8")).digest()
+
+
+def _marca_secreto() -> str:
+    return hashlib.sha256(_secreto_pantalla()).hexdigest()[:12]
+
+
+def _huella_pantalla(numeros: str, sal: str) -> str:
+    return hashlib.scrypt(numeros.encode("ascii"), salt=bytes.fromhex(sal) + _secreto_pantalla(), n=2 ** 14, r=8, p=1).hex()
+
+
+def _tiene_clave_pantalla(eid) -> bool:
+    """¿Su clave sirve? (si cambió el token del bot, las claves viejas ya no se pueden comprobar: el PC debe crear otra)"""
+    return (PANTALLA["claves"].get(eid) or {}).get("marca") == _marca_secreto()
+
+
+def _equipo_con_clave(fuente) -> str:
+    """ID del equipo que reporta con ese nombre y tiene clave ('' si ninguno)."""
+    ids = [e for e, d in EQUIPOS.items() if d.get("pc") == fuente and e in PANTALLA["claves"]]
+    ids += [e for e, c in PANTALLA["claves"].items() if e not in EQUIPOS and c.get("pc") == fuente]
+    return max(ids, key=lambda e: (EQUIPOS.get(e) or {}).get("visto", 0), default="")
+
+
+def _quitar_de_equipo(eid):
+    """(con LOCK tomado) Al cambiar la clave, la anterior deja de servir de inmediato en todos los chats."""
+    for k in ("permisos", "fallos"):
+        for x in [x for x in PANTALLA[k] if x.split("|", 1)[1] == eid]:
+            del PANTALLA[k][x]
+    for c in [c for c, p in ESPERA_PANTALLA.items() if p["equipo"] == eid]:
+        del ESPERA_PANTALLA[c]
+
+
+def _texto_espera(seg) -> str:
+    return f"{int(seg // 3600) + 1} h" if seg > 3600 else f"{int(seg // 60) + 1} min"
+
+
+def _pedir_clave_pantalla(chat_id, fuente, eid):
+    falta = (PANTALLA["fallos"].get(f"{chat_id}|{eid}") or {}).get("hasta", 0) - time.time()
+    if falta > 0:
+        _enviar_mensaje(chat_id, f"🔒 Demasiados intentos. Inténtalo en {_texto_espera(falta)}.")
+        return
+    if not _tiene_clave_pantalla(eid):
+        _enviar_mensaje(chat_id, f"🔒 <b>{html.escape(_nombre_pc(fuente))}</b> debe crear su clave otra vez, desde el programa.")
+        return
+    ESPERA_CLAVE.pop(str(chat_id), None)
+    ESPERA_NOMBRE.pop(str(chat_id), None)
+    ESPERA_PANTALLA[str(chat_id)] = {"fuente": fuente, "equipo": eid, "ts": time.time()}
+    _enviar_mensaje(chat_id, f"🔑 Escribe la clave de <b>{html.escape(_nombre_pc(fuente))}</b>.\n\n"
+                             "Borro tu mensaje apenas lo lea. Para cancelar: /cancelar")
+
+
+def _recibir_clave_pantalla(chat_id, texto: str, message_id):
+    """El chat tenía una foto esperando la clave y escribió algo."""
+    pend = ESPERA_PANTALLA.get(str(chat_id))
+    _borrar_mensaje(chat_id, message_id)
+    if not pend:
+        return
+    if time.time() - pend["ts"] > VIGENCIA_CLAVE_SEG:
+        ESPERA_PANTALLA.pop(str(chat_id), None)
+        _enviar_mensaje(chat_id, "⌛ Se acabó el tiempo. Escribe /pantalla otra vez.")
+        return
+    if not re.fullmatch(r"[0-9]{4}", texto):
+        _enviar_mensaje(chat_id, "La clave son 4 números. Escríbela otra vez o /cancelar.")
+        return
+    eid, fuente, k = pend["equipo"], pend["fuente"], f"{chat_id}|{pend['equipo']}"
+    guardada = dict(PANTALLA["claves"].get(eid) or {})
+    bien = _tiene_clave_pantalla(eid) and hmac.compare_digest(_huella_pantalla(texto, guardada["sal"]), guardada["huella"])
+    with LOCK:
+        if ESPERA_PANTALLA.get(str(chat_id)) is not pend or (PANTALLA["claves"].get(eid) or {}).get("huella") != guardada.get("huella"):
+            return                                    # cambió la clave (o ya se respondió) mientras se revisaba
+        if bien:
+            ESPERA_PANTALLA.pop(str(chat_id), None)
+            PANTALLA["fallos"].pop(k, None)
+            PANTALLA["permisos"][k] = time.time() + CONSULTA_HORAS * 3600
+        else:
+            f = PANTALLA["fallos"].setdefault(k, {"n": 0, "hasta": 0})
+            f["n"] += 1
+            f["ts"] = time.time()
+            quedan = MAX_INTENTOS_PANTALLA - f["n"] % MAX_INTENTOS_PANTALLA if f["n"] % MAX_INTENTOS_PANTALLA else 0
+            espera = 0
+            if not quedan:
+                espera = 86400 if f["n"] >= MAX_FALLOS_PANTALLA_DIA else BLOQUEO_CLAVE_SEG
+                f["hasta"] = time.time() + espera
+                f["n"] = 0 if f["n"] >= MAX_FALLOS_PANTALLA_DIA else f["n"]
+                ESPERA_PANTALLA.pop(str(chat_id), None)
+        _guardar_pantalla()
+    if bien:
+        _manejar_callback_consulta(chat_id, f"con:f:{_id_pc(fuente)}")
+    elif quedan:
+        _enviar_mensaje(chat_id, f"❌ Clave incorrecta. Te {'queda 1 intento' if quedan == 1 else f'quedan {quedan} intentos'}.")
+    else:
+        _enviar_mensaje(chat_id, f"🔒 Clave incorrecta. Podrás intentarlo en {_texto_espera(espera - 1)}.")
+
+
+def _equipo_de_la_peticion():
+    """(datos, ID, error). La clave de un PC solo la toca ese mismo equipo: tienen que coincidir su ID y su huella."""
+    datos = request.get_json(silent=True) or {}
+    if not _autorizado(datos):
+        return datos, "", (jsonify({"ok": False, "error": "token inválido"}), 403)
+    eid, huella = _datos_equipo(datos)
+    fuente = " ".join(str(datos.get("fuente") or "").split())[:80]
+    if not eid or not fuente:
+        return datos, "", (jsonify({"ok": False, "error": "No se pudo leer el nombre de Windows de este equipo."}), 400)
+    guardada = (EQUIPOS.get(eid) or {}).get("huella")
+    if (guardada and guardada != huella) or not _anotar_equipo(eid, huella, fuente):
+        return datos, "", (jsonify({"ok": False, "error": "Otro equipo ya usa este ID. Avisa a soporte."}), 409)
+    if not _pantalla_lista():
+        return datos, "", (jsonify({"ok": False, "error": "El bot no pudo leer sus datos. Inténtalo en un minuto."}), 503)
+    return datos, eid, None
+
+
+@app.route("/clave-pantalla/estado", methods=["POST"])
+def estado_clave_pantalla():
+    """El Extractor pregunta si este equipo ya tiene clave."""
+    _, eid, error = _equipo_de_la_peticion()
+    return error or jsonify({"ok": True, "tiene": _tiene_clave_pantalla(eid)})
+
+
+@app.route("/clave-pantalla", methods=["POST"])
+def poner_clave_pantalla():
+    """El Extractor crea o cambia la clave. No pide la anterior: quien está en ese PC ya está viendo la pantalla."""
+    datos, eid, error = _equipo_de_la_peticion()
+    if error:
+        return error
+    numeros = str(datos.get("clave") or "")
+    if not re.fullmatch(r"[0-9]{4}", numeros):
+        return jsonify({"ok": False, "error": "La clave son 4 números."}), 400
+    sal = secrets.token_hex(16)
+    huella = _huella_pantalla(numeros, sal)
+    pc = EQUIPOS[eid]["pc"]
+    with LOCK:
+        previa = PANTALLA["claves"].get(eid)
+        cambio = previa is not None
+        PANTALLA["claves"][eid] = {"sal": sal, "huella": huella, "marca": _marca_secreto(), "pc": pc, "desde": time.time()}
+        _quitar_de_equipo(eid)
+        _guardar_pantalla()
+    if DATABASE_URL:                                  # se confirma que quedó en la base: si no, al reiniciar el bot el PC quedaría sin clave
+        _db_esperar(12)
+        if not _DB["ok"]:
+            with LOCK:
+                if previa:
+                    PANTALLA["claves"][eid] = previa
+                else:
+                    PANTALLA["claves"].pop(eid, None)
+                _guardar_pantalla()
+            return jsonify({"ok": False, "error": "No se pudo guardar la clave. Inténtalo en un minuto."}), 503
+    if cambio:
+        for admin in TELEGRAM_ADMIN_IDS:
+            _enviar_mensaje(admin, f"🔑 <b>{html.escape(eid)} · {html.escape(_nombre_pc(pc))}</b> cambió la clave de su pantalla.")
+    return jsonify({"ok": True})
+
+
+_cargar_pantalla()
+
+
 @app.route("/foto-parada", methods=["POST"])
 def recibir_foto_parada():
-    """Un PC manda la foto de su pantalla porque su proceso se detuvo. Solo a los administradores; no se guarda."""
+    """Un PC manda la foto de su pantalla porque su proceso se detuvo. Solo a los administradores; no se guarda.
+    Si el PC tiene clave, les llega el aviso sin la foto. La de un PC privado sin clave, solo al dueño."""
     datos = request.get_json(silent=True) or {}
     if not _autorizado(datos):
         return jsonify({"ok": False, "error": "token inválido"}), 403
@@ -2590,7 +2854,12 @@ def recibir_foto_parada():
     pie = (f"{'⏸' if datos.get('detenido') else '🛑'} <b>{html.escape(_nombre_pc(fuente))}</b> se detuvo · {_ahora_colombia().strftime('%H:%M:%S')}\n"
            f"{html.escape(str(datos.get('empresa') or ''))} · {html.escape(str(datos.get('servidor') or ''))}\n"
            f"{html.escape(str(datos.get('motivo') or '')[:300])}")
-    enviadas = [_enviar_foto(a, foto, pie) for a in TELEGRAM_ADMIN_IDS]
+    if not _pantalla_lista() or _equipo_con_clave(fuente):         # con clave no se manda la foto: se avisa y se pide si se quiere ver
+        for a in TELEGRAM_ADMIN_IDS:
+            _enviar_mensaje(a, pie, botones=[("📷 Ver la pantalla", f"con:f:{_id_pc(fuente)}")])
+        return jsonify({"ok": True, "sin_foto": True})
+    destinos = {str(TELEGRAM_CHAT_ID or "").strip()} - {""} if _es_pc_privado(fuente) else TELEGRAM_ADMIN_IDS
+    enviadas = [_enviar_foto(a, foto, pie) for a in destinos]
     return jsonify({"ok": any(enviadas)})
 
 
@@ -2881,6 +3150,9 @@ def entregar_comandos():
     if not _autorizado(datos):
         return jsonify({"ok": False, "error": "token inválido"}), 403
     fuente = datos.get("fuente", "")
+    eid, huella = _datos_equipo(datos)
+    if eid and fuente:                                             # desde la v1.6.1: el ID se sabe desde el primer momento
+        _anotar_equipo(eid, huella, fuente)
     _registrar_y_avisar_pc(fuente, datos.get("version"))
     ahora = time.time()
     entregar = []

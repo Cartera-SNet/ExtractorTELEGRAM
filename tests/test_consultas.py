@@ -175,6 +175,53 @@ class TestFotoDeParada(Base):
         self.assertEqual(self.fotos, [])
 
 
+class TestPcPrivado(Base):
+    """PC_PRIVADO: la pantalla de ese PC solo la ve el dueño (111); 222 también es administrador y 333 entró con la contraseña."""
+    def setUp(self):
+        super().setUp()
+        extra = [mock.patch.object(bot, "PC_PRIVADO", {"PC VICTOR"}), mock.patch.object(bot, "TELEGRAM_CHAT_ID", "111"),
+                 mock.patch.object(bot, "TELEGRAM_ADMIN_IDS", {"111", "222"})]
+        for p in extra: p.start(); self.parches.append(p)
+        bot.CONSULTA_PERMITIDA["333"] = time.time() + 999
+        self.pc("PC VICTOR"); self.pc("PC-B"); self.lote(L2, "PC VICTOR")
+
+    def parar(self, fuente): return self.c.post("/foto-parada", json={"token": "clave", "fuente": fuente, "motivo": "x", "detenido": True, "archivo_b64": b64(b"JPG")})
+    def pcs_en_botones(self): return {t for t, _ in self.enviados[-1][2]}
+
+    def test_el_dueno_la_ve_y_puede_pedir_las_demas(self):
+        self.hablar(111, "/pantalla"); self.assertEqual(self.pcs_en_botones(), {"PC-A", "PC-B", "PC VICTOR"})
+        self.hablar(111, "/pantalla victor"); (o,) = bot.ORDENES.values(); self.assertEqual((o["fuente"], o["comando"]), ("PC VICTOR", "pantalla"))
+        self.hablar(111, "/pantalla pc-b"); self.assertEqual(len(bot.ORDENES), 2)
+
+    def test_a_los_demas_no_les_sale_ni_escribiendolo_ni_con_un_boton_viejo(self):
+        for quien in (222, 333):
+            self.hablar(quien, "/pantalla"); self.assertEqual(self.pcs_en_botones(), {"PC-A", "PC-B"})
+            self.hablar(quien, "/pantalla victor"); self.assertIn("privado", self.enviados[-1][1])
+            self.boton(quien, f"con:f:{bot._id_pc('PC VICTOR')}"); self.assertIn("privado", self.enviados[-1][1])
+        self.assertEqual(bot.ORDENES, {})
+        self.hablar(222, "/pantalla pc-b"); (o,) = bot.ORDENES.values(); self.assertEqual(o["fuente"], "PC-B")
+
+    def test_la_foto_al_detenerse_va_solo_al_dueno(self):
+        self.parar("PC VICTOR"); self.assertEqual([f[0] for f in self.fotos], ["111"])
+        self.parar("PC-B"); self.assertEqual(sorted(f[0] for f in self.fotos[1:]), ["111", "222"])
+
+    def test_cambiarle_el_nombre_o_usar_el_id_no_la_abre(self):
+        bot.NOMBRES_PC["PC VICTOR"] = "OTRO NOMBRE"
+        self.hablar(222, "/pantalla otro"); self.assertIn("privado", self.enviados[-1][1])
+        with mock.patch.object(bot, "PC_PRIVADO", {"SNET777"}), mock.patch.dict(bot.EQUIPOS, {"SNET777": {"pc": "PC-B", "visto": time.time()}}):
+            self.hablar(222, "/pantalla snet777"); self.assertIn("privado", self.enviados[-1][1])
+        self.assertEqual(bot.ORDENES, {})
+
+    def test_sin_dueno_no_la_ve_nadie_y_lo_demas_sigue_igual(self):
+        with mock.patch.object(bot, "TELEGRAM_CHAT_ID", ""):
+            self.hablar(111, "/pantalla victor"); self.assertIn("privado", self.enviados[-1][1])
+            self.parar("PC VICTOR"); self.assertEqual(self.fotos, [])
+        self.hablar(222, "/errores victor"); (o,) = bot.ORDENES.values(); self.assertEqual((o["fuente"], o["comando"]), ("PC VICTOR", "errores"))
+
+    def test_el_nombre_se_reconoce_como_lo_escriban(self):
+        for t in ("PC VICTOR", "pc-victor", " Pc_Victor "): self.assertEqual(bot._nombre_simple(t), "PC VICTOR")
+
+
 class TestLoDeSiempre(Base):
     def test_los_otros_comandos_no_cambian(self):
         self.hablar(999, "/estado"); self.assertIn("En proceso", self.enviados[-1][1])
